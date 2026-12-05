@@ -23,3 +23,6 @@ __pycache__/
 *.rej
 paths.env
 
+# Written by bootstrap/doctor runs; a real install has these under DM_CRON_ROOT, not here
+settings.json
+nullius/
