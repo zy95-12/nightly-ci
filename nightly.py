@@ -603,15 +603,24 @@ def canary(target: str, cfg: dict, cat: Path, suffix: str = "") -> tuple[bool, d
 
 # ---------------------------------------------------------------- dashboard
 
+class NoBoardAccess(RuntimeError):
+    """The board repo is unreachable with this token. Not a run failure."""
+
+
 def gh(path: str, method: str = "GET", body: dict | None = None) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         f"https://api.github.com/repos/{DASH['repo']}{path}", data=data, method=method,
         headers={"Authorization": f"Bearer {token()}", "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        payload = r.read()
-        return json.loads(payload) if payload else {}
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            payload = r.read()
+            return json.loads(payload) if payload else {}
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404):
+            raise NoBoardAccess(f"{method} /repos/{DASH['repo']}{path}: HTTP {e.code}") from e
+        raise
 
 
 def get_file(path: str) -> tuple[str, str] | None:
@@ -662,7 +671,12 @@ def disambiguate_id(run_id: str, smoke: bool) -> str:
     """Two runs on the same day (cron + manual) must not overwrite each other's board entry."""
     if smoke:
         return run_id
-    current = get_file(f"{DASH['dir']}/runs.json")
+    try:
+        current = get_file(f"{DASH['dir']}/runs.json")
+    except urllib.error.HTTPError as e:
+        # 401/403: this token cannot read the board repo (a personal install, or a PAT
+        # without access). The board is optional; the run is not. See publish_no_board().
+        raise NoBoardAccess(f"cannot read {DASH['repo']}: HTTP {e.code}") from e
     if not current:
         return run_id
     try:
@@ -1178,7 +1192,11 @@ def execute_attempt(args, cfg: dict, state: dict, state_dir: Path, sha: str,
     base_id = (f"dm-{target}-{datetime.now():%Y%m%d}"
                + ("-smoke" if smoke else "")
                + ("-fallback" if attempt == "fallback" else ""))
-    run_id = disambiguate_id(base_id, smoke)
+    try:
+        run_id = disambiguate_id(base_id, smoke)
+    except NoBoardAccess as e:
+        say("board: no access (", e, "); keeping the plain id")
+        run_id = base_id
     out = state_dir / f"{run_id}.json"
     if should_record_last_good(attempt, smoke, counts):
         record_last_good(target, state_dir, sha, counts, run_id, seconds)
@@ -1232,8 +1250,16 @@ def execute_attempt(args, cfg: dict, state: dict, state_dir: Path, sha: str,
                                   else " (--no-publish)" if args.no_publish
                                   else " (main is off the board until the Bee report chain works)"))
     else:
-        publish(built["entry"], out)
-        state["published"] = True
+        try:
+            publish(built["entry"], out)
+            state["published"] = True
+        except NoBoardAccess as e:
+            # A board the token cannot reach is a degraded install, not a broken run: the
+            # numbers are on disk either way, and a nightly that fails over a dashboard
+            # nobody granted access to would be silent for the wrong reason.
+            say("publish skipped (no board access):", e)
+            state["published"] = False
+            state["publish_skipped"] = str(e)
 
     state["status"] = "ran" if code == 0 else "ran-with-error"
     prune_jobs(target)

@@ -182,11 +182,51 @@ def shlex_first(text: str, name: str) -> str:  # tiny helper so check_paths_file
     return ""
 
 
+def check_obs() -> dict:
+    """Optional: without credentials the evidence stays local (archive.py says so plainly)."""
+    ak = os.environ.get("OBS_AK", "").strip()
+    sk = os.environ.get("OBS_SK", "").strip()
+    bucket = os.environ.get("OBS_BUCKET", "").strip()
+    creds = os.environ.get("OBS_CREDS_FILE", "").strip()
+    if (ak and sk) or (creds and os.path.exists(creds)):
+        return check("OBS archive", OK, f"credentials present (bucket {bucket or 'default'})")
+    return check("OBS archive", WARN, "no OBS credentials; evidence will stay local-only")
+
+
+def check_board() -> dict:
+    """Optional: publishing needs write access to the dashboard repo, not everyone has it."""
+    try:
+        token = paths.TOKEN_FILE.read_text().strip()
+    except FileNotFoundError:
+        return check("dashboard repo", WARN, "no token; publish will be skipped")
+    if not token:
+        return check("dashboard repo", WARN, "no token; publish will be skipped")
+
+    import urllib.error
+    import urllib.request
+    repo = os.environ.get("DASH_REPO", "agent-ci-infra/dashboard")
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            perms = (json.load(r) or {}).get("permissions") or {}
+    except urllib.error.HTTPError as e:
+        return check("dashboard repo", WARN, f"{repo}: HTTP {e.code}; publish will be skipped")
+    except Exception as e:
+        return check("dashboard repo", WARN, f"{type(e).__name__}: {e}")
+    if perms.get("push"):
+        return check("dashboard repo", OK, f"{repo} is writable")
+    return check("dashboard repo", WARN, f"{repo} is read-only for this token; publish will be skipped")
+
+
 CHECKS = [
     check_nullius,
     check_paths_file,
     check_token,
     check_model,
+    check_obs,
+    check_board,
     check_docker,
     lambda: check_disk(float(os.environ.get("DM_DISK_MIN_GB", "5"))),
 ]

@@ -64,9 +64,12 @@ git clone git@github.com:zy95-12/nightly-ci.git && cd nightly-ci
 python <root>/dm-cron/doctor.py          # 只读；--json 给机器看，--offline 跳过联网
 ```
 
-九项：两个仓能读、origin 在、nullius 可导入、`paths.env` 与安装一致、GitHub token、
-模型网关（真发一个 1-token 请求）、docker 可用、磁盘、GAIA 缓存、`nullius standard fit gaia`。
-`FAIL` 表示夜跑会挂，`WARN` 表示能跑但会降级（例如没有 OBS 凭证，证据只留本地）。
+十一项：两个仓能读、origin 在、nullius 可导入、`paths.env` 与安装一致、GitHub token、
+模型网关（真发一个 1-token 请求）、OBS 凭证、看板仓写权限、docker 可用、磁盘、GAIA 缓存、
+`nullius standard fit gaia`。
+`FAIL` 表示夜跑会挂；`WARN` 表示能跑但降级——没有 OBS 凭证证据只留本地，没有看板写权限
+就不上板，两者都不算失败。`nightly.py` 对看板 401/403 也是同样的处理：`publish skipped
+(no board access)`，`state["published"] = false`，退出码不受影响。
 
 ### 手工部署（不走 bootstrap）
 
