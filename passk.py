@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """pass@k / pass^k over several GAIA job directories of the same patched sha.
 
-    passk.py --job /root/dm-nightly/jobs/release/release-20261201-0933 \
-             --job /root/dm-nightly/jobs/release/release-20261201-trial2 \
-             --job /root/dm-nightly/jobs/release/release-20261201-trial3
+    passk.py --job <root>/dm-nightly/jobs/release/release-20261201-0933 \
+             --job <root>/dm-nightly/jobs/release/release-20261201-trial2 \
+             --job <root>/dm-nightly/jobs/release/release-20261201-trial3
 
 Per task: PASS = reward 1.0, ERROR = agent exception without a pass, FAIL = answered wrongly.
 raw      uses every task in all trials (an ERROR is a failure).

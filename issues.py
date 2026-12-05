@@ -16,6 +16,8 @@ import re
 from datetime import date
 from pathlib import Path
 
+import paths
+
 TEMPLATE_HEADINGS = ("### Checklist", "### 🐞 Detailed Description of the Problem",
                      "### Detailed Environment Information Description", "### Version Information",
                      "### Additional Information", "### Screenshots / Recordings")
@@ -192,7 +194,7 @@ def main() -> int:
     if a.create and index.get("issues"):
         from pathlib import Path as _Path
         print(json.dumps(create(_Path(a.out) / "index.json",
-                                _Path("/root/dm-nightly/token").read_text().strip()),
+                                paths.TOKEN_FILE.read_text().strip()),
                          ensure_ascii=False, indent=1))
     return 0
 

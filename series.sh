@@ -2,20 +2,22 @@
 # Serial bench series on the latest release build: wait for GAIA, then pi-bench, then past-bench.
 # GAIA is started separately (run.sh release); this script only serializes what comes after it.
 set -uo pipefail
-DIR=/root/dm-cron
-CAT=/root/dmcat-mcp
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PATHFILE=${DM_CRON_PATHS:-$DIR/paths.env}
+[ -r "$PATHFILE" ] || { echo "series.sh: $PATHFILE missing; run bootstrap.sh" >&2; exit 1; }
+. "$PATHFILE"
+
+CAT=$CATALOGUE_MCP
 MODEL=${MODEL:-deepseek-flash}
-NULLIUS=/root/nullius/.venv/bin/nullius
-JOBS=/root/dm-nightly/jobs/mcp
 STAMP=$(date +%Y%m%d-%H%M)
-LOG=$DIR/log/series-$STAMP.log
-STATE=$DIR/state/series/$STAMP.json
-mkdir -p "$JOBS" "$DIR/state/series"
+LOG=$LOGS/series-$STAMP.log
+STATE_OUT=$STATE/series/$STAMP.json
+mkdir -p "$JOBS" "$STATE/series"
 
 say() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
 lock_free() {
-  /root/nullius/.venv/bin/python - "$DIR/release.lock" <<'PY'
+  "$PY" - "$DIR/release.lock" <<'PY'
 import fcntl, sys
 fh = open(sys.argv[1], "a")
 try:
@@ -46,6 +48,6 @@ rc_past=$?
 say "past-bench exit=$rc_past job=$JOBS/$PAST_NAME"
 
 printf '{"stamp":"%s","catalogue":"%s","model":"%s","pi":{"rc":%d,"job":"%s"},"past":{"rc":%d,"job":"%s"},"finished":"%s"}\n' \
-  "$STAMP" "$CAT" "$MODEL" "$rc_pi" "two-waves" "$rc_past" "$PAST_NAME" "$(date '+%F %T')" > "$STATE"
-say "series done pi=$rc_pi past=$rc_past state=$STATE"
+  "$STAMP" "$CAT" "$MODEL" "$rc_pi" "two-waves" "$rc_past" "$PAST_NAME" "$(date '+%F %T')" > "$STATE_OUT"
+say "series done pi=$rc_pi past=$rc_past state=$STATE_OUT"
 exit 0

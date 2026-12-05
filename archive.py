@@ -25,15 +25,17 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+import paths
+
 REPO = "openJiuwen-ai/DigitalMate"
 SOURCE = "bench"
 LANE = "bench"
 BUCKET = "digitalmate-ci-log"
 PREFIX = ("digitalmate/v1/repos/" + REPO + "/sources/" + SOURCE +
           "/runs/{run_id}/attempts/{attempt}/lanes/" + LANE)
-RUNTIME_ROOT = Path("/root/.local/share/nullius/standard/agents/digitalmate")
-TOKEN_FILE = Path("/root/dm-nightly/token")
-SETTINGS = Path("/root/.config/nullius/settings.json")
+RUNTIME_ROOT = paths.RUNTIME_DIR
+TOKEN_FILE = paths.TOKEN_FILE
+SETTINGS = paths.SETTINGS
 
 
 # ------------------------------------------------------------------ helpers
@@ -77,8 +79,8 @@ def _literal_secrets() -> list[str]:
             out.append(token)
     except Exception:
         pass
-    for line in (Path("/root/dm-tools/feishu.env").read_text().splitlines()
-                 if Path("/root/dm-tools/feishu.env").exists() else []):
+    feishu = paths.FEISHU_ENV
+    for line in (feishu.read_text().splitlines() if feishu.exists() else []):
         if "=" in line and not line.lstrip().startswith("#"):
             value = line.split("=", 1)[1].strip()
             if len(value) >= 16:
@@ -93,7 +95,9 @@ PATTERNS = [
         r"(?i)\b(api[_-]?key|access[_-]?key|secret[_-]?key|password|passwd|token)\b"
         r"\s*[:=]\s*[\"']?[A-Za-z0-9._\-]{12,}")),
     ("gateway-host", re.compile(r"aigw\.openjiuwen\.com")),
-    ("home-path", re.compile(r"/root/")),
+    # Where the operator keeps things is itself a hint worth redacting: it names the account
+    # and the layout. Match this install's real root rather than assuming /root.
+    ("home-path", re.compile(re.escape(str(paths.ROOT)) + r"/")),
 ]
 
 
@@ -324,8 +328,8 @@ def collect(ctx: dict) -> Path:
                                               else "logs") / name, literals, hits)
         for src in sorted(job.glob(".work/*.log")):
             copy_redacted(src, staging / "logs" / src.name, literals, hits)
-        for src in (Path("/root/dm-cron/log") / f"{ctx['target']}-nullius.log",
-                    Path("/root/dm-cron/log") / f"prepare-{ctx['target']}.log"):
+        for src in (paths.LOGS / f"{ctx['target']}-nullius.log",
+                    paths.LOGS / f"prepare-{ctx['target']}.log"):
             if src.is_file():
                 copy_redacted(src, staging / "logs" / src.name, literals, hits)
         cases, error_lines = _collect_trials(job, staging, literals, hits)

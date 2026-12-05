@@ -21,3 +21,5 @@ __pycache__/
 *.bak
 *.orig
 *.rej
+paths.env
+

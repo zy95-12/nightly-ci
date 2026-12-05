@@ -6,7 +6,7 @@ The adapter copies each runtime's `.jiuwenswarm/.trace` into
 Each lane has `traces-YYYY-MM-DD.jsonl` (OTLP resourceSpans batches) and per-session SQLite
 stores, so this reads the JSONL and reports what was captured.
 
-    trajectories.py --job /root/dm-nightly/jobs/release/<job>
+    trajectories.py --job <root>/dm-nightly/jobs/release/<job>
     trajectories.py --job <job> --dump /tmp/spans.jsonl
 """
 from __future__ import annotations

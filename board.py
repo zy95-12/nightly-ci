@@ -14,24 +14,26 @@ import json
 import os
 from zoneinfo import ZoneInfo
 
+import paths
+
 TZ = ZoneInfo("Asia/Shanghai")
 META_GLOBS = [
-    "/root/.local/share/nullius/standard/upstreams/gaia/*/.gaia-cache/"
+    f"{paths.UPSTREAMS}/gaia/*/.gaia-cache/"
     "hub/datasets--gaia-benchmark--GAIA/snapshots/*/2023/validation/metadata.parquet",
-    "/root/.local/share/nullius/standard/upstreams/gaia/*/.gaia-cache/"
+    f"{paths.UPSTREAMS}/gaia/*/.gaia-cache/"
     "datasets/parquet/default-*/0.0.0/*/parquet-train.arrow",
 ]
 
 
 def metadata() -> list[dict]:
     """The GAIA validation split: 165 rows with their annotations."""
-    paths = [p for pattern in META_GLOBS for p in glob.glob(pattern)]
-    if not paths:
+    found = [p for pattern in META_GLOBS for p in glob.glob(pattern)]
+    if not found:
         raise SystemExit("no GAIA metadata copy under .gaia-cache")
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    for path in sorted(paths):
+    for path in sorted(found):
         try:
             if path.endswith(".parquet"):
                 rows = pq.read_table(path).to_pylist()

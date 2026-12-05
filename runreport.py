@@ -22,9 +22,9 @@ Usage (inspect one run, without publishing):
 Refresh the pass@3 noise baseline after another same-commit three-run series:
     runreport.py --update-pass3 --target release --state-dir state/release \
         --series-label 2026-12-03 --series-commit abcdef123456 \
-        --job /root/dm-nightly/jobs/release/release-20261203-0400 \
-        --job /root/dm-nightly/jobs/release/release-20261203-trial2 \
-        --job /root/dm-nightly/jobs/release/release-20261203-trial3
+        --job <root>/dm-nightly/jobs/release/release-20261203-0400 \
+        --job <root>/dm-nightly/jobs/release/release-20261203-trial2 \
+        --job <root>/dm-nightly/jobs/release/release-20261203-trial3
 """
 from __future__ import annotations
 

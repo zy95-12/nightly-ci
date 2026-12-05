@@ -32,22 +32,26 @@ from pathlib import Path
 import archive as evidence
 import contracts
 import issues as issue_drafts
+import paths
 import runreport
 
-HOME = Path("/root/dm-cron")
-SRC = Path("/root/dm-src")
-WORK = HOME / "work"
-PATCHES = HOME / "patches"
-STATE = HOME / "state"
-LOGS = HOME / "log"
-JOBS = Path("/root/dm-nightly/jobs")
-VENV = Path("/root/nullius/.venv/bin")
-NULLIUS = VENV / "nullius"
-PY = VENV / "python"
-TOKEN_FILE = Path("/root/dm-nightly/token")
-SETTINGS = Path("/root/.config/nullius/settings.json")
-BUNDLED_AGENT = Path("/root/nullius/app/nullius/catalogue/agents/digitalmate/agent.json")
-RUNTIME_DIR = Path("/root/.local/share/nullius/standard/agents/digitalmate")
+HOME = paths.HOME
+SRC = paths.SRC
+WORK = paths.WORK
+PATCHES = paths.PATCHES
+STATE = paths.STATE
+LOGS = paths.LOGS
+JOBS = paths.JOBS
+VENV = paths.VENV
+NULLIUS = paths.NULLIUS
+PY = paths.PY
+TOKEN_FILE = paths.TOKEN_FILE
+SETTINGS = paths.SETTINGS
+BUNDLED_AGENT = paths.BUNDLED_AGENT
+RUNTIME_DIR = paths.RUNTIME_DIR
+ENV_FILE = paths.ENV_FILE
+FEISHU_ENV = paths.FEISHU_ENV
+
 
 MODEL = os.environ.get("DM_MODEL", "deepseek-flash")
 CONCURRENCY = os.environ.get("DM_CONCURRENCY", "4")
@@ -94,8 +98,8 @@ def product_env(target: str = "release") -> dict:
     return env
 
 def load_env_file() -> None:
-    """Operator settings in /root/dm-cron/env (KEY=VALUE), e.g. a Keenable search key."""
-    path = HOME / "env"
+    """Operator settings in <home>/env (KEY=VALUE), e.g. the model key or a search key."""
+    path = ENV_FILE
     if not path.exists():
         return
     for line in path.read_text().splitlines():
@@ -111,7 +115,7 @@ DASH = {"repo": "agent-ci-infra/dashboard", "branch": "digitalmate",
 TARGETS = {
     "main": {
         "ref": "main",
-        "catalogue": "/root/dmcat-main",
+        "catalogue": paths.catalogue("main"),
         "title": "main (v3.1) + nullius adapter",
         # v3.1 main: no patch series, the adapter talks the public HM-C1 API
         "start_after": "",
@@ -123,7 +127,7 @@ TARGETS = {
     },
     "release": {
         "ref": "release_v0.1.13",
-        "catalogue": "/root/dmcat-release",
+        "catalogue": paths.catalogue("release"),
         "title": "release_v0.1.13 + nullius patch",
         "start_after": "",
         # do not start a second full run just before the next 00:00 main slot
@@ -417,7 +421,7 @@ def finish_failure(args, state: dict, kind: str, reason: str, extra: str = "") -
     state["reason"] = f"{kind}: {detail}"
     say({"blocked": "BLOCKED", "broken": "BROKEN", "failed": "FAILED"}[status] + ":",
         state["reason"])
-    hint = (f"\n补丁串需要在 /root/dm-cron/patches/{args.target}.mbox 上重做。"
+    hint = (f"\n补丁串需要在 {PATCHES}/{args.target}.mbox 上重做。"
             if kind == "patch-conflict" else "")
     feishu_text(f"DigitalMate 夜间 GAIA（{args.target}）"
                 f"{'被跳过' if status == 'blocked' else '失败'}：{state['reason']}{hint}")
@@ -810,7 +814,8 @@ def prune_jobs(target: str) -> None:
 
 
 def pyarrow_python() -> str | None:
-    for p in sorted(glob.glob("/root/.local/share/nullius/standard/drivers/gaia/*/.venv/bin/python")):
+    pattern = str(paths.UPSTREAMS.parent / "drivers/gaia/*/.venv/bin/python")
+    for p in sorted(glob.glob(pattern)):
         try:
             if subprocess.run([p, "-c", "import pyarrow"], capture_output=True).returncode == 0:
                 return p
@@ -820,7 +825,7 @@ def pyarrow_python() -> str | None:
 
 
 def feishu_text(text: str) -> None:
-    env_file = Path("/root/dm-tools/feishu.env")
+    env_file = FEISHU_ENV
     if not env_file.exists():
         return
     cred = {}
@@ -895,7 +900,7 @@ Everything here is pinned to the run recorded in the manifest.
 3. Command (from the repository root of the benchmark):
 
    ```bash
-   NULLIUS_CATALOGUE=<catalogue> /root/nullius/.venv/bin/nullius standard run gaia digitalmate \
+   NULLIUS_CATALOGUE=<catalogue> {NULLIUS} standard run gaia digitalmate \
      --dataset gaia-validation --model {model} --provider custom --backend container \
      -j 4 --timeout agent=1800 --jobs <jobs> --name <job>
    ```
@@ -959,7 +964,7 @@ def publish_bundle(args, state: dict, result: dict) -> None:
              f"{state.get('model')} · -j {state.get('concurrency')}.\n"
              f"Raw {counts.get('pass')}/{counts.get('results')}. Full bundle: every archived object, "
              f"including `repro/inputs.tar.gz` (task attachments + WorkSwarm/Bee trajectories).")
-    proc = subprocess.run(["/usr/bin/python3", "/root/dm-cron/bundle.py", "--run-dir", run_dir,
+    proc = subprocess.run([PY, str(HOME / "bundle.py"), "--run-dir", run_dir,
                            "--tag", tag, "--title", f"GAIA evidence {stamp} ({args.target})",
                            "--notes", notes], capture_output=True, text=True, timeout=3600)
     try:
@@ -1062,7 +1067,7 @@ def finish_archive(args, cfg, state: dict, arc: dict, state_dir: Path) -> None:
         "issue_count": len(json.loads((issues_dir / "index.json").read_text()).get("issues", []))
         if (issues_dir / "index.json").is_file() else 0,
         "failing_units": failing_units(job), "issues_dir": str(issues_dir),
-        "patch_series": f"/root/dm-cron/patches/{args.target}.mbox",
+        "patch_series": str(PATCHES / f"{args.target}.mbox"),
         "command": state.get("command", ""),
         "repro_readme": repro_readme(args.target, cfg["ref"], state.get("sha") or "",
                                      image_label or "未记录", MODEL),
@@ -1076,7 +1081,7 @@ def finish_archive(args, cfg, state: dict, arc: dict, state_dir: Path) -> None:
     missing = result.get("missing") or []
     no_credentials = any("缺少 OBS 凭据" in str(item) for item in missing)
     if no_credentials:
-        say("archive: local evidence only (no OBS credentials in /root/dm-cron/env)")
+        say(f"archive: local evidence only (no OBS credentials in {ENV_FILE})")
     prune_archives(state_dir)
     if result.get("status") == "failed" and upload and not no_credentials:
         feishu_text(f"DigitalMate 夜间 GAIA（{args.target}）证据归档失败：{result.get('missing')}")

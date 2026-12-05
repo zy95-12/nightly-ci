@@ -4,18 +4,25 @@
 set -uo pipefail
 TARGET=${1:?usage: run.sh main|release}
 shift
-DIR=/root/dm-cron
-mkdir -p "$DIR/log" "$DIR/state/$TARGET"
+
+# Nothing pythonic is guaranteed on PATH at cron time, so bootstrap writes the paths out
+# once and every entry point sources that file instead of hardcoding them.
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PATHFILE=${DM_CRON_PATHS:-$DIR/paths.env}
+[ -r "$PATHFILE" ] || { echo "run.sh: $PATHFILE missing; run bootstrap.sh" >&2; exit 1; }
+. "$PATHFILE"
+
+mkdir -p "$LOGS" "$STATE/$TARGET"
 
 # one run per target at a time; a stale lock from a killed run must not block forever
 exec 9>"$DIR/$TARGET.lock"
 if ! flock -n 9; then
-  echo "$(date '+%F %T') $TARGET: another run holds the lock; skipping" >> "$DIR/log/$TARGET.log"
+  echo "$(date '+%F %T') $TARGET: another run holds the lock; skipping" >> "$LOGS/$TARGET.log"
   exit 0
 fi
 
-echo "$(date '+%F %T') $TARGET: start" >> "$DIR/log/$TARGET.log"
-/root/nullius/.venv/bin/python "$DIR/nightly.py" --target "$TARGET" "$@" >> "$DIR/log/$TARGET.log" 2>&1
+echo "$(date '+%F %T') $TARGET: start" >> "$LOGS/$TARGET.log"
+"$PY" "$DIR/nightly.py" --target "$TARGET" "$@" >> "$LOGS/$TARGET.log" 2>&1
 rc=$?
-echo "$(date '+%F %T') $TARGET: end rc=$rc" >> "$DIR/log/$TARGET.log"
+echo "$(date '+%F %T') $TARGET: end rc=$rc" >> "$LOGS/$TARGET.log"
 exit "$rc"

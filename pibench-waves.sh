@@ -2,12 +2,14 @@
 # pi-bench for DigitalMate in two waves: 3 personas (-j 3), then 2 (-j 2).
 # A person: 20 tasks, so the unit timeout must cover the whole persona (7200s).
 set -uo pipefail
-DIR=/root/dm-cron
-CAT=${NULLIUS_CATALOGUE:-/root/dmcat-mcp}
+DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PATHFILE=${DM_CRON_PATHS:-$DIR/paths.env}
+[ -r "$PATHFILE" ] || { echo "pibench-waves.sh: $PATHFILE missing; run bootstrap.sh" >&2; exit 1; }
+. "$PATHFILE"
+
+CAT=${NULLIUS_CATALOGUE:-$CATALOGUE_MCP}
 MODEL=${MODEL:-deepseek-flash}
-NULLIUS=/root/nullius/.venv/bin/nullius
-JOBS=/root/dm-nightly/jobs/mcp
-LOG=${1:-$DIR/log/pibench-$(date +%Y%m%d-%H%M).log}
+LOG=${1:-$LOGS/pibench-$(date +%Y%m%d-%H%M).log}
 W1=$DIR/tests/pibench-wave1.txt
 W2=$DIR/tests/pibench-wave2.txt
 mkdir -p "$JOBS"

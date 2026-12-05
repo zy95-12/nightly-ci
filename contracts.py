@@ -7,8 +7,8 @@ our own patch series + adapter override, and the Nullius catalogue/CLI. A silent
 change used to show up only as a canary that fails for an opaque reason; this file names the
 broken contract instead.
 
-    contracts.py --worktree /root/dm-cron/work/release --catalogue /root/dmcat-release \
-                 --sha <patched sha> --adapter /root/dm-cron/adapter/release
+    contracts.py --worktree <root>/dm-cron/work/release --catalogue <catalogue> \
+                 --sha <patched sha> --adapter <root>/dm-cron/adapter/release
 
 Exit code 0 when every check passes; 1 with one line per broken contract otherwise.
 """
@@ -21,6 +21,8 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import paths
 
 PRODUCT_FILES = (
     "harness/personal-agent/services/agent_bridge/src/server_engine/server.py",
@@ -136,7 +138,7 @@ def check_catalogue(catalogue: Path, sha: str, report: Report) -> None:
 
 
 def check_nullius(report: Report) -> None:
-    nullius = "/root/nullius/.venv/bin/nullius"
+    nullius = str(paths.NULLIUS)
     try:
         out = subprocess.run([nullius, "standard", "run", "--help"], capture_output=True,
                              text=True, timeout=60).stdout
@@ -208,7 +210,7 @@ def main() -> int:
     ap.add_argument("--no-nullius", action="store_true", help="skip the CLI probe")
     a = ap.parse_args()
 
-    env_file = Path("/root/dm-cron/env")
+    env_file = paths.ENV_FILE
     if env_file.is_file():
         for line in env_file.read_text().splitlines():
             line = line.strip()

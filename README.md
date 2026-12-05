@@ -12,6 +12,8 @@
 
 ```
 .
+├── bootstrap.sh / doctor.py          装一台新机器 / 装完自检
+├── paths.py                          所有路径的唯一来源（也供 shell 用）
 ├── run.sh / nightly.py / board.py    调度：两轮、加锁、canary、fallback、看板
 ├── archive.py / bundle.py / obs_put.py  证据归档（OBS 对象布局、manifest、脱敏）
 ├── runreport.py / passk.py            运行报告（pass@3 噪声带、任务级翻转）
@@ -33,24 +35,55 @@
 
 ## 部署到一台新机器
 
-这台机器此前只有一份，代码活在磁盘上、没有版本历史。本仓是那份代码的镜像，日常仍以
-`/root/dm-cron` 为准；改完记得同步回来（见文末“与本仓的关系”）。
+一条命令的路径：
 
 ```bash
-git clone <this-repo> /root/dm-cron
-cd /root/dm-cron
+git clone git@github.com:zy95-12/nightly-ci.git && cd nightly-ci
+./bootstrap.sh
+```
 
-# 1. 凭证：只有这个文件需要手工铺，且永远不进仓
-cp .env.example env && chmod 600 env && $EDITOR env   # 填 OBS_AK/OBS_SK，飞书可选
+`bootstrap.sh` 做八件事，每一步都可重入（已完成的会跳过）：
 
-# 2. 外部依赖（都不归本仓管，脚本只按固定路径用它们）
-#    /root/nullius/.venv/bin/{nullius,python}   nullius 本体 + 依赖
-#    /root/dm-src                               产品源码仓，worktree 的母体
-#    /root/dmcat-main /root/dmcat-release        两轮各自的 catalogue 产物
-#    /root/dm-nightly/jobs                       job 输出（约 4G/轮，会被 prune）
-#    /root/.config/nullius/settings.json         模型网关 key
+1. 检查 `git` / `python3`（≥3.11）/ `docker`；
+2. 在 `DM_CRON_ROOT`（默认 `~/.dm-cron`）下摊开目录，把自己挪成 `<root>/dm-cron`，
+   再克隆 `nullius` 和 `DigitalMate`（`release_v0.1.13`）；
+3. 在 `<root>/nullius/.venv` 里 `pip install -e .`；
+4. 铺凭证骨架（`env`、`dm-nightly/token`、`settings.json`），填过的不会覆盖；
+5. 由 `paths.py` 导出 `<root>/dm-cron/paths.env`，shell 入口靠它取路径；
+6. 报告 GAIA 数据是否已缓存（没有的话首跑自己下，约 11M）；
+7. crontab（**默认不动**，加 `--cron` 才写 `00:00 main` / `04:00 release`）；
+8. **冒烟**：`run.sh release --limit 2`，走完取代码→打补丁→准备 runtime→下载 GAIA→跑 2 题→归档，
+   和正式夜跑同一条路径，只是题量 1/80。凭证没铺好就跳过并告诉你缺什么。
 
-# 3. crontab（时刻是系统时钟，Asia/Shanghai）
+参数：`--root DIR`（换安装位置）、`--no-smoke`、`--cron`。仓库地址可用
+`DM_NULLIUS` / `DM_DIGITALMATE` / `DM_REPO` 覆盖。
+
+装完随时自检：
+
+```bash
+python <root>/dm-cron/doctor.py          # 只读；--json 给机器看，--offline 跳过联网
+```
+
+九项：两个仓能读、origin 在、nullius 可导入、`paths.env` 与安装一致、GitHub token、
+模型网关（真发一个 1-token 请求）、docker 可用、磁盘、GAIA 缓存、`nullius standard fit gaia`。
+`FAIL` 表示夜跑会挂，`WARN` 表示能跑但会降级（例如没有 OBS 凭证，证据只留本地）。
+
+### 手工部署（不走 bootstrap）
+
+生产机是这种情况：代码早已在 `/root/dm-cron`，只要把路径对齐。
+
+```bash
+export DM_CRON_ROOT=/root
+export DM_CATALOGUE_MAIN=/root/dmcat-main      # 老布局：catalogue 在 dm-cron 旁边
+export DM_CATALOGUE_RELEASE=/root/dmcat-release
+cd /root/dm-cron && /root/nullius/.venv/bin/python paths.py env > paths.env
+```
+
+`DM_CRON_ROOT=/root` + 上两个变量，就是原来那套绝对路径的重建。除此之外：
+
+```bash
+cp .env.example env && chmod 600 env && $EDITOR env   # OBS_AK/OBS_SK，飞书可选
+
 crontab -l > /tmp/cron.bak
 cat >> /tmp/cron.bak <<'CRON'
 0 0 * * * /root/dm-cron/run.sh main
@@ -58,16 +91,16 @@ cat >> /tmp/cron.bak <<'CRON'
 CRON
 crontab /tmp/cron.bak
 
-# 4. 冒烟：两道检查都应先过，再跑 2 题确认链路通
-/root/nullius/.venv/bin/python contracts.py \
-    --worktree /root/dm-cron/work/release --catalogue /root/dmcat-release \
-    --sha "$(git -C /root/dm-cron/work/release rev-parse HEAD)" \
-    --adapter /root/dm-cron/adapter/release
-./run.sh release --limit 2 --dry-run
+python doctor.py
+./run.sh release --limit 2
 ```
 
-路径常量写死在 `nightly.py:34-50`（`HOME`/`SRC`/`VENV`/`JOBS`/`SETTINGS` 等），换机器布局要改那里。
-`DM_*` 环境变量（模型、并发、超时、保留天数、磁盘水位）可以覆盖默认值，见同段常量。
+外部依赖（不归本仓管，脚本按 `paths.py` 的位置用）：
+`<root>/nullius/.venv/bin/{nullius,python}`、`<root>/dm-src`（worktree 母体）、
+`<root>/dm-nightly/jobs`（约 4G/轮，会被 prune）、`~/.config/nullius/settings.json`。
+
+所有路径来自 `paths.py` 一个文件；`.py` 和 `.sh` 都不再写绝对路径。
+`DM_*` 环境变量（模型、并发、超时、保留天数、磁盘水位）仍可覆盖默认值。
 
 ## 与本仓的关系
 

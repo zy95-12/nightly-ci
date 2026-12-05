@@ -23,6 +23,8 @@ import shutil
 import tempfile
 import urllib.error
 import urllib.parse
+
+import paths
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -100,7 +102,7 @@ def main() -> int:
     ap.add_argument("--notes", default="", help="release body (markdown)")
     ap.add_argument("--target", default="main", help="commit-ish the tag points at")
     ap.add_argument("--repo", default=REPO)
-    ap.add_argument("--token-file", default="/root/dm-nightly/token")
+    ap.add_argument("--token-file", default=str(paths.TOKEN_FILE))
     ap.add_argument("--slim", action="store_true",
                     help="drop repro/inputs.tar.gz (task attachments + trajectories)")
     ap.add_argument("--dry-run", action="store_true")
