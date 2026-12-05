@@ -1,5 +1,23 @@
+# Operator credentials -- never commit. See .env.example for the keys expected.
+env
+.env
+*.env
+
+# OBS credential file (see docs/obs-evidence-storage-guide.md)
+obs_creds
+
+# Run products: 2.3G on the production host, all of it regenerable from a rerun.
+state/
+log/
+work/
+
+# Runtime leftovers
 __pycache__/
 *.pyc
-.venv/
-venv/
-.pytest_cache/
+*.pyo
+*.lock
+
+# A stale worktree or job dir can leave these behind
+*.bak
+*.orig
+*.rej

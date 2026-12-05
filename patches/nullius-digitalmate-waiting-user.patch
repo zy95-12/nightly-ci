@@ -1,0 +1,16 @@
+--- /tmp/hive_gateway.orig.py	2026-11-27 17:08:00.596189408 +0800
++++ /root/nullius/app/nullius/catalogue/agents/digitalmate/hive_gateway.py	2026-11-27 17:08:21.786638058 +0800
+@@ -138,7 +138,12 @@
+         for ref in sorted(completion.tasks - completion.terminals):
+             result = gateway.rpc("hive.result.get", task_ref=ref)
+             if result.get("status") == "waiting_user":
+-                raise RuntimeError("DigitalMate Bee task requires user input")
++                # A conversational benchmark's user can answer this: end the turn with the
++                # question instead of failing the trial. A single-turn benchmark scores it
++                # as a wrong/no-final answer, which is still better than a crash.
++                interaction = result.get("interaction") or {}
++                question = interaction.get("question") if isinstance(interaction, dict) else None
++                return text_answer(question or completion.answer)
+             if result.get("status") not in {"pending", "available"}:
+                 raise RuntimeError("DigitalMate returned an invalid Hive result status")
+         completion.collect(gateway.events)

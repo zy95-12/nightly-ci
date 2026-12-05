@@ -1,0 +1,3438 @@
+From 387e70bd34ecdc1dbb1a9633c84148b394fe9782 Mon Sep 17 00:00:00 2001
+From: Etienne Filhol <etienne.filhol@hotmail.fr>
+Date: Tue, 17 Nov 2026 19:49:00 +0100
+Subject: [PATCH 1/5] fix(hive): retain task receipts in Home responses for
+ headless clients
+
+---
+ .../agent_bridge/src/server_engine/hive_home_trial.py    | 9 ++++++---
+ .../agent_bridge/tests/test_hive_bee_product_search.py   | 6 ++++--
+ .../services/agent_bridge/tests/test_hive_home_trial.py  | 8 ++++++--
+ temp/hive-beebou/home-trial.md                           | 7 +++++++
+ 4 files changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/harness/personal-agent/services/agent_bridge/src/server_engine/hive_home_trial.py b/harness/personal-agent/services/agent_bridge/src/server_engine/hive_home_trial.py
+index 787b06f0..a3cf5263 100644
+--- a/harness/personal-agent/services/agent_bridge/src/server_engine/hive_home_trial.py
++++ b/harness/personal-agent/services/agent_bridge/src/server_engine/hive_home_trial.py
+@@ -331,8 +331,9 @@ class HiveHomeTrial:
+                                                read=client.calendar_read, single_write=client.calendar_write)
+         try:
+             params = {'message_id': request.submission_id, 'text': text, **references}
+-            await self.turns.send_message(params, send, home_trial=True, home_pdf=home_pdf,
+-                                          authenticated_home_ref=request.room_id, observe_admission=observe_admission)
++            hive_reply = await self.turns.send_message(params, send, home_trial=True, home_pdf=home_pdf,
++                                                       authenticated_home_ref=request.room_id,
++                                                       observe_admission=observe_admission)
+             submission_returned = True
+             snapshot = await self.engine.snapshot_async()
+             await self.project(snapshot)
+@@ -340,7 +341,9 @@ class HiveHomeTrial:
+             if not submission_returned and isinstance(error, EngineError):
+                 raise
+             raise EngineError(ErrorCode.RECEIPT_UNKNOWN, 'Reconcile this Beebou submission with the original ID') from error
+-        return {'snapshot': snapshot}
++        # Headless clients need the original dispatch receipt as well as the
++        # transcript. Re-submitting through the direct route would lose Home provenance.
++        return {'snapshot': snapshot, 'hive_reply': hive_reply}
+ 
+     def handles_history(self, request: EngineRequest) -> bool:
+         if not self._retained_legacy_receipts or request.action != "room.messages":
+diff --git a/harness/personal-agent/services/agent_bridge/tests/test_hive_bee_product_search.py b/harness/personal-agent/services/agent_bridge/tests/test_hive_bee_product_search.py
+index 303ff545..f4aa8fb8 100644
+--- a/harness/personal-agent/services/agent_bridge/tests/test_hive_bee_product_search.py
++++ b/harness/personal-agent/services/agent_bridge/tests/test_hive_bee_product_search.py
+@@ -36,8 +36,8 @@ async def running(tmp_path, monkeypatch, *, entry="home"):
+             if entry != "direct_no_home":
+                 room = result(await request(ws, "home", "room.home"))["room_id"]
+             if entry == "home":
+-                result(await request(ws, "send", "room.message", room_id=room, agent_id="digitalmate",
+-                                     submission_id="ordinary-task", text="Prepare a report"))
++                submitted = result(await request(ws, "send", "room.message", room_id=room, agent_id="digitalmate",
++                                                 submission_id="ordinary-task", text="Prepare a report"))
+             else:
+                 result(await rpc(ws, "send", "hive.message.send",
+                                  {"message_id": "ordinary-task", "text": "Prepare a report"}))
+@@ -45,6 +45,8 @@ async def running(tmp_path, monkeypatch, *, entry="home"):
+             tasks = await bootstrap.repository.task_list(bootstrap.scope)
+             assert len(tasks.items) == 1
+             task = tasks.items[0]
++            assert submitted["hive_reply"]["message_id"] == "ordinary-task"
++            assert submitted["hive_reply"]["task_refs"] == [task.task_ref]
+             host = BeeHost(bridge, tmp_path)
+             reached, release = asyncio.Event(), asyncio.Event()
+             host.hold["parked"] = (reached, release)
+diff --git a/harness/personal-agent/services/agent_bridge/tests/test_hive_home_trial.py b/harness/personal-agent/services/agent_bridge/tests/test_hive_home_trial.py
+index b5589674..64aa3072 100644
+--- a/harness/personal-agent/services/agent_bridge/tests/test_hive_home_trial.py
++++ b/harness/personal-agent/services/agent_bridge/tests/test_hive_home_trial.py
+@@ -79,8 +79,12 @@ async def test_opted_in_activity_history_through_authenticated_home(tmp_path, mo
+     bridge._hive_turn_service.model.call = beebou_model
+     async with socket_for(bridge) as ws:
+         home = result(await request(ws, 'home', 'room.home'))['room_id']
+-        result(await request(ws, 'chat', 'room.message', room_id=home, agent_id='digitalmate',
+-                             submission_id='11111111-1111-4111-8111-111111111111', text=FIRST))
++        submitted = result(await request(ws, 'chat', 'room.message', room_id=home, agent_id='digitalmate',
++                                        submission_id='11111111-1111-4111-8111-111111111111', text=FIRST))
++        assert submitted['hive_reply']['message_id'] == '11111111-1111-4111-8111-111111111111'
++        assert submitted['hive_reply']['answer'] == FIRST_REPLY
++        assert submitted['hive_reply']['task_refs'] == []
++        assert submitted['snapshot']['messages']
+         activity = result(await rpc(ws, 'activity', 'hive.activity.get', {}))
+         lane, = activity['lanes']
+         assert lane['kind'] == 'beebou'
+diff --git a/temp/hive-beebou/home-trial.md b/temp/hive-beebou/home-trial.md
+index dffa21e2..17e14053 100644
+--- a/temp/hive-beebou/home-trial.md
++++ b/temp/hive-beebou/home-trial.md
+@@ -10,6 +10,13 @@ The trial covers ordinary Home text, same-ID response replay, equivalent managed
+ 
+ A snapshot or projection exception after the Hive submission returns gives `RECEIPT_UNKNOWN`. Replay the original submission to recover its persisted rows.
+ 
++Home submissions also return `hive_reply` beside `snapshot`: the turn owner's
++original receipt, including `message_id`, `status`, `answer` and `task_refs`
++when available. Headless callers can follow delegated results while retaining
++the authenticated Home provenance needed by search and attachment tools. This
++receipt completes one turn; dispatched tasks still need their terminal results
++and Beebou reports. Existing snapshot consumers are unchanged.
++
+ ## Activity history candidate
+ 
+ The Activities panel shows Beebou's conversation and one conversation per Bee. The lane identifies the original bot within the authenticated workspace and principal. Eviction releases the working slot. The old Bee's history remains readable under its original identity. A successor Bee has its own lane.
+-- 
+2.43.0
+
+
+From 4cd8e6b6dc700ba1e36b1bc693da0ebb5976817c Mon Sep 17 00:00:00 2001
+From: Etienne Filhol <etienne.filhol@hotmail.fr>
+Date: Tue, 17 Nov 2026 19:55:08 +0100
+Subject: [PATCH 2/5] fix(ci): migrate Nullius adapter to the current
+ DigitalMate Hive runtime
+
+---
+ .nullius/README.md                            |  89 +++++
+ .nullius/agents/digitalmate/agent.json        |  40 +++
+ .nullius/agents/digitalmate/gateway.py        | 227 +++++++++++++
+ .nullius/agents/digitalmate/prepare.py        |  68 ++++
+ .nullius/agents/digitalmate/run.py            | 141 ++++++++
+ .../agents/digitalmate/tests/test_gateway.py  | 251 +++++++++++++++
+ .../agents/digitalmate/tests/test_prepare.py  |  65 ++++
+ .nullius/agents/digitalmate/tests/test_run.py | 141 ++++++++
+ .nullius/ci.py                                | 234 ++++++++++++++
+ .nullius/tests/test_ci.py                     | 304 ++++++++++++++++++
+ 10 files changed, 1560 insertions(+)
+ create mode 100644 .nullius/README.md
+ create mode 100644 .nullius/agents/digitalmate/agent.json
+ create mode 100644 .nullius/agents/digitalmate/gateway.py
+ create mode 100644 .nullius/agents/digitalmate/prepare.py
+ create mode 100644 .nullius/agents/digitalmate/run.py
+ create mode 100644 .nullius/agents/digitalmate/tests/test_gateway.py
+ create mode 100644 .nullius/agents/digitalmate/tests/test_prepare.py
+ create mode 100644 .nullius/agents/digitalmate/tests/test_run.py
+ create mode 100644 .nullius/ci.py
+ create mode 100644 .nullius/tests/test_ci.py
+
+diff --git a/.nullius/README.md b/.nullius/README.md
+new file mode 100644
+index 00000000..14b9787b
+--- /dev/null
++++ b/.nullius/README.md
+@@ -0,0 +1,89 @@
++# DigitalMate on Nullius
++
++This catalogue makes DigitalMate's existing Hive / WorkSwarm service callable
++by Nullius. Nullius owns GAIA datasets, prompts, scoring, repetition, sandboxing,
++and the model relay. No separate DigitalMate GAIA harness is used.
++
++## Agent adapter
++
++- `agents/digitalmate/agent.json` defines the `digitalmate` catalogue entry.
++- `run.py` starts an isolated Hive instance; `gateway.py` submits through Home,
++  consumes its `hive_reply` receipt and waits for committed answers and Bee results.
++  This is a command adapter, not ACP or a new agent loop.
++- `prepare.py` follows the product image's two-environment installation:
++  WorkSwarm's runtime plus the Host's local agent-core wheel, history recovery
++  and Bridge extras.
++
++`NULLIUS_CATALOGUE` loads the definition. CI substitutes its exact product
++commit and generates fresh proofs; the example pin is not the CI revision.
++The product receives only Nullius's relay URL, token and model through
++`API_BASE`, `API_KEY` and `MODEL_NAME`, never the provider key or HF token.
++
++One GAIA attachment (up to 10 MiB) uses Home's upload API. Hive currently has no
++public binding for Nullius's writable task directory; multi-file workspaces are
++rejected. `agent.workspace/v1` remains unproven,
++so GAIA stops at conformance. No legacy runner or synthetic workspace fallback
++is enabled.
++
++## CI behavior
++
++`nightly.yml` (scheduled/manual) and `bench.yml` (`gaia` or `all`) call
++`run-ci.sh` on `[self-hosted, macOS, ARM64, harmonyos]` runners. The bootstrap
++installs **`nullius-eval==0.1.1` from PyPI** ([latest tag](https://github.com/ThinkFlowLab/nullius/releases/tag/v0.1.1)), pinned in
++`nullius-requirement.txt`, then runs `ci.py`.
++
++The helper verifies the checkout against `github.sha`, loads its committed
++adapter, prepares that revision and runs `standard check` plus fresh proofs
++for `agent.task/v1`, `agent.workspace/v1` and `agent.search/v1` (8 checks).
++After all ports pass, it runs the first **6 level-1 tasks × 3 trials** with Muse Contributor 1.3
++on OpenRouter, containers and a **$1 GAIA cap**. Conformance costs are separate.
++
++GAIA forces `HF_ENDPOINT=https://huggingface.co`: the mirror cannot serve gated
++GAIA files and loses authentication on redirects. Other benchmarks keep their
++mirror configuration. Installation and downloads stay under each run's private
++`--work` directory, with **no persistent cache**. CI uses `RUNNER_TEMP`; remove
++local scratch directories when finished.
++
++The gate uses Nullius's **adjusted solve rate**, requires all planned trials
++and rejects capped/incomplete runs or a missing score. The default threshold
++is 0; quality misses are report-only unless `enforce_gate` is enabled.
++Setup/execution failures fail the job regardless. Exit codes: 0 gate passed,
++1 gate missed, 2 setup/execution failure. Repeated-run `pass_hat_k` metrics are
++reported separately from the solve rate.
++
++Only aggregate `report.md`, `summary.json` and `result.json` go in `--out` for
++upload. Gated task content, attachments and traces stay in the private work tree.
++
++## Run locally
++
++Requires **uv, installed Python 3.12, Git and a working Docker daemon**.
++The bootstrap does not download Python. Supply `HF_TOKEN` with gated GAIA
++access and `OPENROUTER_API_KEY` securely in the environment (GitHub secrets in
++CI). Other providers use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `MODEL_API_KEY`
++with `MODEL_API_URL` for a custom endpoint.
++
++The helper passes HF credentials through Nullius 0.1.1's internal
++`NULLIUS_LICENCES` host handoff; its headless CLI does not yet read `HF_TOKEN`
++directly. Provider keys stay with the relay and are stripped from installation.
++
++From a **committed checkout containing this integration**, with a fresh work
++path for each invocation:
++
++```sh
++bash .nullius/run-ci.sh --source "$PWD" --expected-sha "$(git rev-parse HEAD)" \
++  --work /tmp/digitalmate-gaia-ci-private --out /tmp/digitalmate-gaia-ci-report \
++  --repeat 3 --threshold 0
++```
++
++Overrides: `GAIA_MODEL`, `GAIA_PROVIDER`, `GAIA_DATASET`, `GAIA_PRICE` and
++`GAIA_MAX_USD`. A capped run requires a known model price or an explicit override.
++Uncommitted product/adapter changes are not included in the evaluated revision.
++
++## Tests
++
++Use a Python environment with `websockets` for the adapter tests:
++
++```sh
++python3 -B -m unittest discover -s .nullius/tests -p 'test_*.py'
++python3 -B -m unittest discover -s .nullius/agents/digitalmate/tests -p 'test_*.py'
++```
+diff --git a/.nullius/agents/digitalmate/agent.json b/.nullius/agents/digitalmate/agent.json
+new file mode 100644
+index 00000000..f1cf6176
+--- /dev/null
++++ b/.nullius/agents/digitalmate/agent.json
+@@ -0,0 +1,40 @@
++{
++  "schema": "nullius.agent/v1",
++  "key": "digitalmate",
++  "label": "DigitalMate",
++  "summary": "DigitalMate's Hive service with Beebou and its owned WorkSwarm Bee runtime.",
++  "upstream": {
++    "repository": "https://github.com/openJiuwen-ai/DigitalMate",
++    "tested": "89d1e173e02e844be4e03af2b8f142480a9f87e6",
++    "license": "Apache-2.0"
++  },
++  "install": {
++    "python": "3.12",
++    "project": ".",
++    "pip": [
++      "websockets==15.0.1"
++    ]
++  },
++  "start": {
++    "command": [
++      "{install}/.venv/bin/python",
++      "{here}/run.py",
++      "--install",
++      "{install}",
++      "{prompt}"
++    ]
++  },
++  "model": {
++    "apis": [
++      "chat"
++    ],
++    "env": {
++      "API_BASE": "{base_url}",
++      "API_KEY": "{key}",
++      "MODEL_NAME": "{model}",
++      "MODEL_PROVIDER": "OpenAI"
++    }
++  },
++  "offers": [],
++  "proven": {}
++}
+diff --git a/.nullius/agents/digitalmate/gateway.py b/.nullius/agents/digitalmate/gateway.py
+new file mode 100644
+index 00000000..b1952363
+--- /dev/null
++++ b/.nullius/agents/digitalmate/gateway.py
+@@ -0,0 +1,227 @@
++"""Call Hive through the authenticated product Gateway, retaining committed replies."""
++from __future__ import annotations
++
++import base64
++import json
++import mimetypes
++import os
++from pathlib import Path
++import stat
++import time
++import uuid
++
++from websockets.exceptions import WebSocketException
++from websockets.sync.client import connect
++
++
++class Gateway:
++    def __init__(self, socket, deadline: float):
++        self.socket, self.deadline = socket, deadline
++        self.sequence = 0
++        self.events: list[dict] = []
++
++    def receive(self, end: float) -> dict:
++        remaining = end - time.monotonic()
++        if remaining <= 0:
++            raise TimeoutError("DigitalMate task deadline exceeded")
++        frame = json.loads(self.socket.recv(timeout=remaining))
++        if not isinstance(frame, dict):
++            raise RuntimeError("DigitalMate Gateway returned an invalid frame")
++        if frame.get("final") is True and frame.get("event") in {
++            "digitalmate.task.text", "hive.beebou.reply",
++        }:
++            self.events.append(frame)
++        return frame
++
++    def rpc(self, method: str, **params) -> dict:
++        self.sequence += 1
++        request_id = f"nullius-{self.sequence}"
++        if time.monotonic() >= self.deadline:
++            raise TimeoutError("DigitalMate task deadline exceeded")
++        self.socket.send(json.dumps({"id": request_id, "method": method, "params": params}, ensure_ascii=False))
++        while True:
++            reply = self.receive(self.deadline)
++            if reply.get("id") != request_id:
++                continue
++            if reply.get("ok") is not True:
++                error = reply.get("error") or {}
++                raise RuntimeError("DigitalMate request rejected: " + str(error.get("code", "unknown")))
++            result = reply.get("result")
++            if not isinstance(result, dict):
++                raise RuntimeError("DigitalMate Gateway returned an invalid response")
++            return result
++
++
++def text_answer(value) -> str:
++    if not isinstance(value, str) or not value.strip():
++        raise RuntimeError("DigitalMate completed without a final answer")
++    return value
++
++
++def task_refs(value) -> set[str]:
++    if not isinstance(value, list) or any(not isinstance(ref, str) or not ref for ref in value):
++        raise RuntimeError("DigitalMate returned an invalid Hive task receipt")
++    return set(value)
++
++
++class Completion:
++    """A user turn and the complete dispatch lineage of its committed Bee reports."""
++
++    def __init__(self, message_id: str):
++        self.message_id = message_id
++        self.initial = False
++        self.tasks: set[str] = set()
++        self.terminals: set[str] = set()
++        self.reports: set[str] = set()
++        self.answer = None
++        self.answer_seq = -1
++        self.seen: set[str] = set()
++
++    def response(self, reply: dict) -> None:
++        if reply.get("message_id") != self.message_id:
++            raise RuntimeError("DigitalMate returned a different submission receipt")
++        status = reply.get("status")
++        if status in {"committed", "COMPLETED"}:
++            self.tasks.update(task_refs(reply.get("task_refs")))
++            self.answer = text_answer(reply.get("answer"))
++            self.initial = True
++        elif status not in {"accepted", "pending"}:
++            raise RuntimeError("DigitalMate Hive turn did not complete: " + str(status))
++
++    def collect(self, events: list[dict]) -> None:
++        # A child may finish before its parent's report arrives. Retain unmatched
++        # events and revisit after the report adds that child's task_ref.
++        changed = True
++        while changed:
++            changed = False
++            for event in events:
++                identity = event.get("event_id")
++                if not isinstance(identity, str) or not identity or identity in self.seen:
++                    continue
++                if event["event"] == "digitalmate.task.text":
++                    ref = event.get("task_id")
++                    if ref not in self.tasks:
++                        continue
++                    if event.get("state") not in (None, "completed"):
++                        raise RuntimeError("DigitalMate Bee task ended: " + str(event["state"]))
++                    text_answer(event.get("text"))
++                    self.terminals.add(ref)
++                else:
++                    trigger, ref = event.get("trigger"), event.get("task_ref")
++                    if trigger == "user":
++                        if event.get("source_message_id") != self.message_id:
++                            continue
++                    elif trigger != "bee_done" or ref not in self.tasks:
++                        continue
++                    if event.get("outcome") != "committed":
++                        raise RuntimeError("DigitalMate Beebou reply did not commit")
++                    self.tasks.update(task_refs(event.get("task_refs")))
++                    if trigger == "user":
++                        self.initial = True
++                    else:
++                        self.reports.add(ref)
++                    sequence = event.get("source_seq")
++                    if not isinstance(sequence, int):
++                        raise RuntimeError("DigitalMate returned an invalid Hive reply sequence")
++                    answer = text_answer(event.get("text"))
++                    if sequence > self.answer_seq:
++                        self.answer, self.answer_seq = answer, sequence
++                self.seen.add(identity)
++                changed = True
++
++    @property
++    def done(self) -> bool:
++        return self.initial and self.tasks <= self.terminals and self.tasks <= self.reports
++
++
++def await_answer(gateway: Gateway, completion: Completion) -> str:
++    while True:
++        completion.collect(gateway.events)
++        if completion.done:
++            return text_answer(completion.answer)
++        for ref in sorted(completion.tasks - completion.terminals):
++            result = gateway.rpc("hive.result.get", task_ref=ref)
++            if result.get("status") == "waiting_user":
++                raise RuntimeError("DigitalMate Bee task requires user input")
++            if result.get("status") not in {"pending", "available"}:
++                raise RuntimeError("DigitalMate returned an invalid Hive result status")
++        completion.collect(gateway.events)
++        if completion.done:
++            return text_answer(completion.answer)
++        # Receive live replies between polls; an idle socket is not a failed task.
++        end = min(gateway.deadline, time.monotonic() + 1)
++        try:
++            gateway.receive(end)
++        except TimeoutError:
++            if time.monotonic() >= gateway.deadline:
++                raise TimeoutError("DigitalMate task deadline exceeded") from None
++
++
++def stop_tasks(gateway: Gateway, completion: Completion) -> None:
++    # Best effort through the public owner. run.py also stops the entire isolated
++    # process group, including a turn that never returned a dispatch receipt.
++    gateway.deadline = time.monotonic() + 5
++    for ref in sorted(completion.tasks - completion.terminals):
++        try:
++            gateway.rpc("hive.bee.stop", operation_id=str(uuid.uuid4()), task_ref=ref)
++        except (OSError, RuntimeError, ValueError, WebSocketException):
++            break
++
++
++def attachment(project_path: Path) -> dict | None:
++    """GAIA supplies at most one attachment; this is not a writable workspace binding."""
++    files = list(project_path.iterdir())
++    if not files:
++        return None
++    if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
++        raise RuntimeError("Hive accepts one regular attachment, not a multi-file workspace")
++    path = files[0]
++    maximum = 10 * 1024 * 1024
++    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
++    with os.fdopen(fd, "rb") as stream:
++        metadata = os.fstat(stream.fileno())
++        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > maximum:
++            raise RuntimeError("Hive attachments must be regular files of at most 10 MiB")
++        content = stream.read(maximum + 1)
++    if len(content) > maximum:
++        raise RuntimeError("Hive attachments must be at most 10 MiB")
++    return {"name": path.name, "media_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
++            "content": base64.b64encode(content).decode("ascii")}
++
++
++def submit_task(prompt: str, project_path: Path, token: str, *, timeout: float = 600,
++                url: str = "ws://127.0.0.1:18092/digitalmate/ws") -> str:
++    """Use Home's provenance for Hive tools and its optional read-only attachment."""
++    uploaded = attachment(project_path)
++    deadline = time.monotonic() + timeout
++    completion = Completion(str(uuid.uuid4()))
++    try:
++        with connect(url, additional_headers={"Authorization": "Bearer " + token},
++                     open_timeout=min(30, timeout), close_timeout=5,
++                     max_size=32 * 1024 * 1024, proxy=None) as socket:
++            gateway = Gateway(socket, deadline)
++            try:
++                home = gateway.rpc("digitalmate.request", action="room.home").get("room_id")
++                if not isinstance(home, str) or not home:
++                    raise RuntimeError("DigitalMate returned no Home room")
++                params = {"action": "room.message", "room_id": home,
++                          "submission_id": completion.message_id, "text": prompt}
++                if uploaded is not None:
++                    result = gateway.rpc("digitalmate.request", action="attachment.upload", room_id=home,
++                                         request_id=str(uuid.uuid4()), **uploaded)
++                    source = (result.get("attachment") or {}).get("source_id")
++                    if not isinstance(source, str) or not source.startswith("attachment-"):
++                        raise RuntimeError("DigitalMate returned no attachment receipt")
++                    params["source_ids"] = [source]
++                    params["text"] += "\n\nAttachment path in Hive's read tools: " + json.dumps(
++                        f"inputs/{source}/{uploaded['name']}", ensure_ascii=False)
++                receipt = gateway.rpc("digitalmate.request", **params).get("hive_reply")
++                if not isinstance(receipt, dict):
++                    raise RuntimeError("DigitalMate Home returned no Hive submission receipt")
++                completion.response(receipt)
++                return await_answer(gateway, completion)
++            except BaseException:
++                stop_tasks(gateway, completion)
++                raise
++    except WebSocketException as error:
++        raise RuntimeError("DigitalMate Gateway connection failed") from error
+diff --git a/.nullius/agents/digitalmate/prepare.py b/.nullius/agents/digitalmate/prepare.py
+new file mode 100644
+index 00000000..4b8bc6d3
+--- /dev/null
++++ b/.nullius/agents/digitalmate/prepare.py
+@@ -0,0 +1,68 @@
++"""Prepare DigitalMate and WorkSwarm in Nullius's container installation."""
++from __future__ import annotations
++
++import argparse
++import os
++from pathlib import Path
++import subprocess
++
++def prepare_runtime(location: Path, revision: str, step) -> None:
++    """Use the product's wheel builder and the same two environments as its image."""
++    marker = location / ".digitalmate-runtime-ready"
++    receipt = f"hive-v1\n{revision}\n"
++    if marker.is_file() and marker.read_text() == receipt:
++        return
++    marker.unlink(missing_ok=True)
++    source, runtime = location / "src", location / "runtime"
++    python = str(location / ".venv/bin/python")
++    wheels = location / "runtime-wheels"
++    step(["uv", "venv", "--seed", "--python", python, str(runtime)])
++    step([str(runtime / "bin/python"), str(source / "harness/personal-agent/deploy/install_runtime.py"),
++          "--harness-dir", str(source / "harness"), "--wheel-dir", str(wheels)])
++    core = list(wheels.glob("openjiuwen-*.whl"))
++    if len(core) != 1:
++        raise RuntimeError("Product runtime installation must produce exactly one local agent-core wheel")
++    # Hive runs agent-core tools in the Host as well as in the owned Bee runtime.
++    step(["uv", "pip", "install", "--python", python, str(source),
++          str(source / "temp/history-context-recovery"), str(core[0]),
++          str(source / "harness/personal-agent/services/agent_bridge") + "[geo,agent]"])
++    step(["uv", "pip", "check", "--python", python])
++    marker.write_text(receipt)
++
++
++def main() -> None:
++    from nullius import paths, settings
++    settings.load(paths.settings_file())
++    from nullius.standard import container, definitions, install
++
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--source", type=Path, help="Fetch the same pinned commit from a local Git checkout")
++    args = parser.parse_args()
++    definition = definitions.get("agent", "digitalmate")
++    if definition is None:
++        raise SystemExit("Set NULLIUS_CATALOGUE to this repository's .nullius directory")
++    if args.source:
++        source = args.source.resolve()
++        subprocess.run(["git", "-C", str(source), "cat-file", "-e",
++                        definition["upstream"]["tested"] + "^{commit}"], check=True)
++        # Fetch the same commit locally without changing either repo's Git config.
++        index = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
++        os.environ["GIT_CONFIG_COUNT"] = str(index + 1)
++        os.environ[f"GIT_CONFIG_KEY_{index}"] = "url." + source.as_uri() + ".insteadOf"
++        os.environ[f"GIT_CONFIG_VALUE_{index}"] = definition["upstream"]["repository"]
++    image = container.base_image()
++    run_in = lambda cmd, where, env=None: container.install_argv(image, where, cmd, env)
++    location = Path(install.packages(definition, run_in=run_in, image=image))
++    try:
++        with (location / "digitalmate-runtime-install.log").open("a") as log:
++            def step(command):
++                subprocess.run(run_in(command, str(location)), env=install.install_env(),
++                               stdout=log, stderr=log, check=True)
++            prepare_runtime(location, definition["upstream"]["tested"], step)
++    finally:
++        install.remove_scratch(str(location))
++    print("DigitalMate runtime prepared:", location)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/.nullius/agents/digitalmate/run.py b/.nullius/agents/digitalmate/run.py
+new file mode 100644
+index 00000000..aef76e6b
+--- /dev/null
++++ b/.nullius/agents/digitalmate/run.py
+@@ -0,0 +1,141 @@
++"""Start the product service with relay credentials and submit Nullius's task."""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++from pathlib import Path
++import signal
++import subprocess
++import sys
++import tempfile
++import time
++from urllib.error import URLError
++from urllib.request import urlopen
++import uuid
++
++from gateway import submit_task
++
++
++def stop(service: subprocess.Popen) -> None:
++    # The supervisor and tool children belong to this trial too.
++    try:
++        os.killpg(service.pid, signal.SIGTERM)
++    except ProcessLookupError:
++        service.wait()
++        return
++    try:
++        service.wait(timeout=15)
++    except subprocess.TimeoutExpired:
++        pass
++    try:
++        os.killpg(service.pid, signal.SIGKILL)
++    except ProcessLookupError:
++        pass
++    service.wait()
++
++
++def require_container() -> None:
++    if not any(Path(path).exists() for path in ("/.dockerenv", "/run/.containerenv")):
++        raise RuntimeError("DigitalMate requires --backend container for service isolation and cleanup")
++
++
++def run(install: Path, prompt: str) -> str:
++    source = install / "src"
++    runtime = install / "runtime/bin/python"
++    launcher = source / "harness/personal-agent/services/agent_bridge/src/server_engine/workswarm_launcher.py"
++    marker = install / ".digitalmate-runtime-ready"
++    if not runtime.is_file() or not marker.is_file() or not marker.read_text().startswith("hive-v1\n"):
++        raise RuntimeError("DigitalMate runtime is not prepared; run .nullius/agents/digitalmate/prepare.py first")
++    if not launcher.is_file():
++        raise RuntimeError("Pinned DigitalMate installation is missing its product launcher")
++    for name in ("API_BASE", "API_KEY", "MODEL_NAME"):
++        if not os.environ.get(name):
++            raise RuntimeError("Nullius relay setting is missing: " + name)
++    require_container()
++
++    # Keep product state outside the benchmark workspace and isolated per trial.
++    with tempfile.TemporaryDirectory(prefix="digitalmate-", dir=Path.home()) as temporary:
++        state = Path(temporary)
++        home = state / "home"
++        home.mkdir()
++        # A CI trial owns a fresh instance, including both Hive runtime processes.
++        # Do not inherit another deployment's endpoints, identity or config files.
++        env = {key: value for key, value in os.environ.items()
++               if not key.startswith(("DIGITALMATE_", "ORBIT_", "LUNA_"))
++               and key not in {"PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "HF_TOKEN",
++                               "NULLIUS_LICENCES", "OPENROUTER_API_KEY", "OPENAI_API_KEY",
++                               "ANTHROPIC_API_KEY", "MODEL_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"}}
++        token = uuid.uuid4().hex
++        env.update(
++            HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
++            XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"),
++            PYTHONNOUSERSITE="1",
++            DIGITALMATE_ACCESS_TOKEN=token,
++            DIGITALMATE_CLIENT_AUTH="instance",
++            DIGITALMATE_SECRET_STORE="file",
++            DIGITALMATE_MEMORY_BACKEND="sqlite-offline",
++            DIGITALMATE_SCHEDULE_SCAN_ENABLED="0",
++            DIGITALMATE_WORKSWARM_COMMAND=json.dumps([str(runtime), str(launcher)]),
++            DIGITALMATE_SEARCH_PYTHON=sys.executable,
++            DIGITALMATE_WORKSWARM_TOOL_PYTHON=str(runtime),
++        )
++        for key in ("NO_PROXY", "no_proxy"):
++            env[key] = ",".join(filter(None, (env.get(key), "127.0.0.1,localhost,::1")))
++        service = subprocess.Popen(
++            [sys.executable, "-m", "server_engine.engine_cli", "serve", "--workspace", str(state),
++             "--host", "127.0.0.1", "--port", "18092",
++             "--hive-results", "--hive-turns", "--hive-bees", "--no-hive-bee-effects"],
++            env=env, stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
++            start_new_session=True, cwd=state,
++        )
++        previous = {}
++        def interrupted(signum, _frame):
++            raise SystemExit(128 + signum)
++        for signum in (signal.SIGTERM, signal.SIGINT):
++            previous[signum] = signal.signal(signum, interrupted)
++        try:
++            deadline = time.monotonic() + 300
++            while True:
++                if service.poll() is not None:
++                    raise RuntimeError("DigitalMate service exited during startup; inspect agent stderr")
++                try:
++                    with urlopen("http://127.0.0.1:18092/health/ready", timeout=2) as response:
++                        if response.status == 200:
++                            break
++                except (URLError, TimeoutError):
++                    pass
++                if time.monotonic() >= deadline:
++                    raise RuntimeError("DigitalMate service did not become ready in 300 seconds")
++                time.sleep(0.5)
++            return submit_task(prompt, Path.cwd(), token)
++        finally:
++            stop(service)
++            # Preserve both runtime logs before deleting trial state.
++            for name in ("workswarm", "bee-workswarm"):
++                runtime_log = state / name / "process.log"
++                if runtime_log.is_file():
++                    from server_engine.engine_config import redact_credentials
++                    with runtime_log.open("rb") as handle:
++                        handle.seek(max(0, runtime_log.stat().st_size - 32768))
++                        tail = handle.read().decode("utf-8", errors="replace")
++                    print(redact_credentials(tail, env), file=sys.stderr)
++            for signum, handler in previous.items():
++                signal.signal(signum, handler)
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--install", required=True, type=Path)
++    parser.add_argument("prompt")
++    args = parser.parse_args()
++    try:
++        print(run(args.install.resolve(), args.prompt))
++        return 0
++    except (RuntimeError, subprocess.SubprocessError, ValueError, OSError) as error:
++        print("digitalmate-nullius: " + str(error), file=sys.stderr)
++        return 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/.nullius/agents/digitalmate/tests/test_gateway.py b/.nullius/agents/digitalmate/tests/test_gateway.py
+new file mode 100644
+index 00000000..c87f9fd8
+--- /dev/null
++++ b/.nullius/agents/digitalmate/tests/test_gateway.py
+@@ -0,0 +1,251 @@
++"""Exercise Hive request/result frames; substitutes do not prove an agent port."""
++from collections import deque
++import base64
++import json
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++from unittest.mock import MagicMock, patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import gateway
++
++
++def terminal(ref, *, state=None):
++    result = {"event": "digitalmate.task.text", "task_id": ref, "execution_id": "run-" + ref,
++              "event_id": "result-" + ref, "committed_message_id": "result-" + ref,
++              "version": 1, "final": True, "text": "Worker text, not the product's final answer"}
++    if state:
++        result.update(state=state, text="")
++    return result
++
++
++def report(ref, *, seq=2, children=(), text="  FINAL ANSWER: São Paulo\n"):
++    return {"event": "hive.beebou.reply", "event_id": "report-" + ref, "final": True,
++            "trigger": "bee_done", "task_ref": ref, "source_seq": seq, "outcome": "committed",
++            "task_refs": list(children), "text": text}
++
++
++class Socket:
++    """A scripted product protocol peer, including pushes interleaved with RPCs."""
++    def __init__(self, *, tasks=(), status="committed", answer="FINAL ANSWER: 42", before=(), polls=None,
++                 initial_error=None, waiting=(), receipt=True):
++        self.tasks, self.status, self.answer = list(tasks), status, answer
++        self.before, self.polls = list(before), polls or {}
++        self.initial_error, self.waiting = initial_error, set(waiting)
++        self.receipt = receipt
++        self.frames, self.inbox = [], deque()
++        self.now = 0.0
++
++    def send(self, text):
++        frame = json.loads(text)
++        self.frames.append(frame)
++        method, params = frame["method"], frame["params"]
++        response = {"id": frame["id"], "ok": True}
++        events = []
++        if method == "digitalmate.request" and params["action"] == "room.home":
++            response["result"] = {"room_id": "home-1"}
++        elif method == "digitalmate.request" and params["action"] == "attachment.upload":
++            response["result"] = {"attachment": {"source_id": "attachment-" + "a" * 32}}
++        elif method == "digitalmate.request" and params["action"] == "room.message":
++            response["result"] = {"snapshot": {}, "hive_reply": {
++                "status": self.status, "message_id": params["submission_id"],
++                "answer": self.answer, "task_refs": self.tasks}}
++            if not self.receipt:
++                response["result"].pop("hive_reply")
++            if self.initial_error:
++                response.update(ok=False, error=self.initial_error)
++            events = self.before
++            for event in events:
++                if event.get("trigger") == "user":
++                    event["source_message_id"] = params["submission_id"]
++        elif method == "hive.result.get":
++            ref = params["task_ref"]
++            pending = self.polls.get(ref, deque())
++            events = pending.popleft() if pending else []
++            response["result"] = {"status": "waiting_user" if ref in self.waiting else
++                                  "available" if any(e.get("event") == "digitalmate.task.text" for e in events)
++                                  else "pending", "task_ref": ref}
++        elif method == "hive.bee.stop":
++            response["result"] = {"status": "stopped"}
++        else:
++            raise AssertionError("Unexpected method: " + method)
++        self.inbox.extend(json.dumps(e) for e in events)
++        self.inbox.append(json.dumps({"event": "digitalmate.stream", "final": True, "text": "Ignore stream"}))
++        self.inbox.append(json.dumps(response))
++
++    def recv(self, *, timeout):
++        assert timeout > 0
++        if self.inbox:
++            return self.inbox.popleft()
++        self.now += timeout
++        raise TimeoutError()
++
++
++class GatewayTests(unittest.TestCase):
++    prompt = '  Read the file.\nReturn {"answer": "its content"}.\n'
++
++    def submit(self, socket, timeout=3, files=None):
++        connection = MagicMock()
++        connection.__enter__.return_value = socket
++        with tempfile.TemporaryDirectory() as directory, \
++                patch.object(gateway, "connect", return_value=connection) as connect, \
++                patch.object(gateway.time, "monotonic", side_effect=lambda: socket.now):
++            for name, content in (files or {}).items():
++                (Path(directory) / name).write_bytes(content)
++            answer = gateway.submit_task(self.prompt, Path(directory), "local-test-token", timeout=timeout)
++        self.assertEqual(connect.call_args.args, ("ws://127.0.0.1:18092/digitalmate/ws",))
++        self.assertEqual(connect.call_args.kwargs["additional_headers"],
++                         {"Authorization": "Bearer local-test-token"})
++        connection.__exit__.assert_called_once()
++        return answer
++
++    def test_nondelegated_turn_preserves_prompt_and_product_answer(self):
++        socket = Socket()
++        self.assertEqual(self.submit(socket), socket.answer)
++        self.assertEqual(len(socket.frames), 2)
++        self.assertEqual(socket.frames[0]["params"]["action"], "room.home")
++        frame = socket.frames[1]
++        self.assertEqual(frame["method"], "digitalmate.request")
++        self.assertEqual(frame["params"]["text"], self.prompt)
++        self.assertEqual(set(frame["params"]), {"action", "room_id", "submission_id", "text"})
++        self.assertEqual(frame["params"]["room_id"], "home-1")
++        self.assertEqual(frame["params"]["action"], "room.message")
++
++    def test_all_delegated_tasks_and_beebou_reports_are_required(self):
++        socket = Socket(tasks=("a", "b"), answer="I dispatched your task.", polls={
++            "a": deque([[terminal("a"), report("a", text="First part")]]),
++            "b": deque([[], [terminal("b"), report("b", seq=3)]]),
++        })
++        self.assertEqual(self.submit(socket), "  FINAL ANSWER: São Paulo\n")
++        polls = [f["params"]["task_ref"] for f in socket.frames if f["method"] == "hive.result.get"]
++        self.assertEqual(polls, ["a", "b", "b"])
++
++    def test_pushes_before_ack_and_out_of_order_child_completion_are_retained(self):
++        socket = Socket(tasks=("parent",), answer="Acknowledgement", before=[
++            terminal("unrelated"), report("unrelated", seq=100, text="Wrong task"),
++            terminal("child"), report("child", seq=3),
++            terminal("parent"), report("parent", children=("child",), text="Follow-up dispatched"),
++        ])
++        self.assertEqual(self.submit(socket), "  FINAL ANSWER: São Paulo\n")
++        self.assertEqual(len(socket.frames), 2)
++
++    def test_pending_initial_turn_waits_for_its_committed_reply(self):
++        initial = report("unused", seq=1, text="FINAL ANSWER: delayed")
++        initial.update(trigger="user", task_ref=None)
++        socket = Socket(status="pending", answer=None, before=[initial])
++        self.assertEqual(self.submit(socket), "FINAL ANSWER: delayed")
++
++    def test_raw_worker_result_without_beebou_report_is_not_final(self):
++        socket = Socket(tasks=("a",), polls={"a": deque([[terminal("a")]])})
++        with self.assertRaisesRegex(TimeoutError, "deadline exceeded"):
++            self.submit(socket)
++        self.assertEqual(sum(f["params"].get("action") == "room.message" for f in socket.frames), 1)
++
++    def test_failure_stopped_and_unavailable_do_not_return_partial_text(self):
++        for state in ("failed", "stopped", "unavailable"):
++            with self.subTest(state=state):
++                socket = Socket(tasks=("a",), polls={"a": deque([[terminal("a", state=state)]])})
++                with self.assertRaisesRegex(RuntimeError, "Bee task ended: " + state):
++                    self.submit(socket)
++
++    def test_waiting_for_user_fails_and_requests_stop_once(self):
++        socket = Socket(tasks=("a",), waiting=("a",))
++        with self.assertRaisesRegex(RuntimeError, "requires user input"):
++            self.submit(socket)
++        stops = [f for f in socket.frames if f["method"] == "hive.bee.stop"]
++        self.assertEqual(len(stops), 1)
++        self.assertEqual(stops[0]["params"]["task_ref"], "a")
++        self.assertTrue(stops[0]["params"]["operation_id"])
++
++    def test_failed_beebou_report_is_not_a_final_answer(self):
++        failed = report("a")
++        failed.update(outcome="failed", text="Failure notice")
++        with self.assertRaisesRegex(RuntimeError, "reply did not commit"):
++            self.submit(Socket(tasks=("a",), before=[terminal("a"), failed]))
++
++    def test_empty_or_malformed_answer_is_rejected(self):
++        for answer in (None, "", " \n", 42, ["42"]):
++            with self.subTest(answer=answer), self.assertRaisesRegex(RuntimeError, "without a final answer"):
++                self.submit(Socket(answer=answer))
++
++    def test_old_home_snapshot_cannot_stand_in_for_a_submission_receipt(self):
++        with self.assertRaisesRegex(RuntimeError, "no Hive submission receipt"):
++            self.submit(Socket(receipt=False))
++
++    def test_rejected_submission_is_not_retried_and_does_not_expose_details(self):
++        socket = Socket(initial_error={"code": "BAD_PARAMS", "message": "private details"})
++        with self.assertRaisesRegex(RuntimeError, "request rejected: BAD_PARAMS") as error:
++            self.submit(socket)
++        self.assertNotIn("private details", str(error.exception))
++        self.assertEqual(len(socket.frames), 2)
++
++    def test_deadline_does_not_resubmit_and_cleans_up_known_tasks(self):
++        socket = Socket(tasks=("a",))
++        with self.assertRaisesRegex(TimeoutError, "deadline exceeded"):
++            self.submit(socket)
++        self.assertEqual(socket.now, 3)
++        self.assertEqual(socket.frames[-1]["method"], "hive.bee.stop")
++        self.assertEqual(sum(f["params"].get("action") == "room.message" for f in socket.frames), 1)
++
++    def test_expired_deadline_prevents_a_request(self):
++        socket = MagicMock()
++        with self.assertRaises(TimeoutError):
++            gateway.Gateway(socket, gateway.time.monotonic() - 1).rpc("digitalmate.request", action="room.home")
++        socket.send.assert_not_called()
++
++    def test_single_attachment_uses_owner_upload_and_home_source_ids(self):
++        socket = Socket()
++        data = b"a,b\n1,2\n"
++        self.assertEqual(self.submit(socket, files={"test data.csv": data}), socket.answer)
++        upload = socket.frames[1]["params"]
++        self.assertEqual(upload["action"], "attachment.upload")
++        self.assertEqual(upload["room_id"], "home-1")
++        self.assertEqual(upload["name"], "test data.csv")
++        self.assertEqual(base64.b64decode(upload["content"]), data)
++        submitted = socket.frames[2]["params"]
++        source = "attachment-" + "a" * 32
++        self.assertEqual(submitted["source_ids"], [source])
++        self.assertTrue(submitted["text"].startswith(self.prompt))
++        self.assertIn(f"inputs/{source}/test data.csv", submitted["text"])
++
++    def test_multi_file_workspace_is_not_silently_ignored(self):
++        with tempfile.TemporaryDirectory() as directory, patch.object(gateway, "connect") as connect:
++            (Path(directory) / "input.txt").write_text("Read me")
++            (Path(directory) / "other.txt").write_text("Read me too")
++            with self.assertRaisesRegex(RuntimeError, "not a multi-file workspace"):
++                gateway.submit_task(self.prompt, Path(directory), "local-test-token")
++            connect.assert_not_called()
++
++    def test_attachment_rejects_directory_symlink_and_oversize_file(self):
++        for kind in ("directory", "symlink", "oversize"):
++            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
++                path = Path(directory) / "input"
++                if kind == "directory":
++                    path.mkdir()
++                elif kind == "symlink":
++                    path.symlink_to("/etc/hostname")
++                else:
++                    with path.open("wb") as output:
++                        output.truncate(10 * 1024 * 1024 + 1)
++                with self.assertRaises(RuntimeError), patch.object(gateway, "connect") as connect:
++                    gateway.submit_task(self.prompt, Path(directory), "local-test-token")
++                connect.assert_not_called()
++
++    def test_connection_failure_is_reported_without_credentials(self):
++        with tempfile.TemporaryDirectory() as directory, \
++                patch.object(gateway, "connect", side_effect=gateway.WebSocketException("private header")):
++            with self.assertRaisesRegex(RuntimeError, "Gateway connection failed") as error:
++                gateway.submit_task(self.prompt, Path(directory), "local-test-token")
++        self.assertNotIn("private header", str(error.exception))
++
++    def test_malformed_matching_response_is_rejected(self):
++        socket = MagicMock()
++        socket.recv.return_value = json.dumps({"id": "nullius-1", "ok": True, "result": "not a result"})
++        with self.assertRaisesRegex(RuntimeError, "invalid response"):
++            gateway.Gateway(socket, gateway.time.monotonic() + 10).rpc("hive.result.get", task_ref="a")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/.nullius/agents/digitalmate/tests/test_prepare.py b/.nullius/agents/digitalmate/tests/test_prepare.py
+new file mode 100644
+index 00000000..e5ecc44d
+--- /dev/null
++++ b/.nullius/agents/digitalmate/tests/test_prepare.py
+@@ -0,0 +1,65 @@
++"""The Host and Bee runtime must use the same locally built agent-core."""
++import importlib.util
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++
++SPEC = importlib.util.spec_from_file_location("digitalmate_prepare", Path(__file__).resolve().parents[1] / "prepare.py")
++prepare = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(prepare)
++
++
++class ProductInstallationTests(unittest.TestCase):
++    def setUp(self):
++        temporary = tempfile.TemporaryDirectory()
++        self.addCleanup(temporary.cleanup)
++        self.location = Path(temporary.name)
++        self.commands = []
++        self.marker = self.location / ".digitalmate-runtime-ready"
++
++    def step(self, command):
++        self.assertFalse(self.marker.exists(), "An incomplete installation must never appear ready")
++        self.commands.append(command)
++        if "--wheel-dir" in command:
++            wheels = Path(command[command.index("--wheel-dir") + 1])
++            wheels.mkdir()
++            (wheels / "openjiuwen-0.1.19-py3-none-any.whl").touch()
++
++    def test_host_uses_runtime_built_core_and_owned_recovery(self):
++        prepare.prepare_runtime(self.location, "revision", self.step)
++        host_install = next(command for command in self.commands if command[:3] == ["uv", "pip", "install"])
++        self.assertIn(str(self.location / "runtime-wheels/openjiuwen-0.1.19-py3-none-any.whl"), host_install)
++        self.assertIn(str(self.location / "src/temp/history-context-recovery"), host_install)
++        self.assertIn(str(self.location / "src/harness/personal-agent/services/agent_bridge") + "[geo,agent]", host_install)
++        self.assertEqual(self.commands[-1][:3], ["uv", "pip", "check"])
++        self.assertEqual(self.marker.read_text(), "hive-v1\nrevision\n")
++        prepare.prepare_runtime(self.location, "revision", lambda command: self.fail("Already prepared"))
++
++    def test_failed_upgrade_removes_old_ready_marker(self):
++        self.marker.write_text("revision\n")
++        def failed(command):
++            self.assertFalse(self.marker.exists())
++            raise subprocess.CalledProcessError(1, command)
++        with self.assertRaises(subprocess.CalledProcessError):
++            prepare.prepare_runtime(self.location, "revision", failed)
++        self.assertFalse(self.marker.exists())
++
++    def test_missing_or_ambiguous_local_core_never_falls_back_to_index(self):
++        for names in ([], ["openjiuwen-0.1.whl", "openjiuwen-0.2.whl"]):
++            with self.subTest(wheels=names), tempfile.TemporaryDirectory() as temporary:
++                location = Path(temporary)
++                wheels = location / "runtime-wheels"
++                wheels.mkdir()
++                for name in names:
++                    (wheels / name).touch()
++                calls = []
++                with self.assertRaisesRegex(RuntimeError, "exactly one local agent-core wheel"):
++                    prepare.prepare_runtime(location, "revision", calls.append)
++                self.assertFalse(any(command[:3] == ["uv", "pip", "install"] for command in calls))
++                self.assertFalse((location / ".digitalmate-runtime-ready").exists())
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/.nullius/agents/digitalmate/tests/test_run.py b/.nullius/agents/digitalmate/tests/test_run.py
+new file mode 100644
+index 00000000..2069da79
+--- /dev/null
++++ b/.nullius/agents/digitalmate/tests/test_run.py
+@@ -0,0 +1,141 @@
++"""The Nullius adapter preserves product answers and owns its trial processes.
++
++No model, network, runtime installation or real process is needed by these tests.
++"""
++from __future__ import annotations
++
++import importlib.util
++from pathlib import Path
++import signal
++import subprocess
++import sys
++import tempfile
++import unittest
++from unittest.mock import MagicMock, Mock, call, patch
++
++
++AGENT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(AGENT))
++SPEC = importlib.util.spec_from_file_location(
++    "digitalmate_nullius_run", AGENT / "run.py"
++)
++assert SPEC is not None and SPEC.loader is not None
++adapter = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(adapter)
++
++
++class PreparedInstallTests(unittest.TestCase):
++    def setUp(self):
++        self.temporary = tempfile.TemporaryDirectory(prefix="digitalmate-nullius-test-")
++        self.addCleanup(self.temporary.cleanup)
++        self.root = Path(self.temporary.name)
++        self.install = self.root / "install"
++        self.relay = {"API_BASE": "http://relay:8080/trial/v1", "API_KEY": "placeholder", "MODEL_NAME": "test-model"}
++
++    def prepare(self):
++        for relative in (
++            "runtime/bin/python", ".digitalmate-runtime-ready",
++            "src/harness/personal-agent/services/agent_bridge/src/server_engine/workswarm_launcher.py",
++        ):
++            file = self.install / relative
++            file.parent.mkdir(parents=True, exist_ok=True)
++            file.touch()
++        (self.install / ".digitalmate-runtime-ready").write_text("hive-v1\n" + "a" * 40 + "\n")
++
++    def test_runtime_must_be_prepared_before_a_process_starts(self):
++        with patch.object(adapter.subprocess, "Popen") as launch:
++            with self.assertRaisesRegex(RuntimeError, "runtime is not prepared"):
++                adapter.run(self.install, "question")
++            self.prepare()
++            (self.install / ".digitalmate-runtime-ready").unlink()
++            with self.assertRaisesRegex(RuntimeError, "runtime is not prepared"):
++                adapter.run(self.install, "question")
++            launch.assert_not_called()
++
++    def test_product_entry_points_must_exist(self):
++        self.prepare()
++        (self.install / "src/harness/personal-agent/services/agent_bridge/src/server_engine/workswarm_launcher.py").unlink()
++        with patch.object(adapter.subprocess, "Popen") as launch:
++            with self.assertRaisesRegex(RuntimeError, "missing its product launcher"):
++                adapter.run(self.install, "question")
++            launch.assert_not_called()
++
++    def test_each_relay_setting_is_required_before_a_process_starts(self):
++        self.prepare()
++        for missing in self.relay:
++            environment = {key: value for key, value in self.relay.items() if key != missing}
++            with self.subTest(missing=missing), patch.dict(adapter.os.environ, environment, clear=True):
++                with patch.object(adapter.subprocess, "Popen") as launch:
++                    with self.assertRaisesRegex(RuntimeError, "relay setting is missing: " + missing):
++                        adapter.run(self.install, "question")
++                    launch.assert_not_called()
++
++    def test_client_failure_still_stops_owned_service(self):
++        self.prepare()
++        service = Mock(pid=43210)
++        service.poll.return_value = None
++        response = MagicMock()
++        response.__enter__.return_value.status = 200
++        failed = RuntimeError("Gateway disconnected")
++        inherited = dict(self.relay, DIGITALMATE_WORKSWARM_WS="ws://old-service",
++                         DIGITALMATE_CONFIG_FILE="/old/config.json", DIGITALMATE_CLIENT_AUTH="gateway",
++                         DIGITALMATE_HIVE_CONFIG="/old/hive.toml", HOME="/old/home",
++                         OPENROUTER_API_KEY="provider-secret", HF_TOKEN="dataset-secret",
++                         PYTHONPATH="/old/site-packages")
++        with patch.dict(adapter.os.environ, inherited, clear=True), \
++                patch.object(adapter, "require_container"), \
++                patch.object(adapter.Path, "home", return_value=self.root), \
++                patch.object(adapter.subprocess, "Popen", return_value=service) as launch, \
++                patch.object(adapter, "submit_task", side_effect=failed) as submit, \
++                patch.object(adapter, "urlopen", return_value=response), \
++                patch.object(adapter.signal, "signal", return_value=signal.SIG_DFL), \
++                patch.object(adapter, "stop") as stop:
++            with self.assertRaisesRegex(RuntimeError, "Gateway disconnected"):
++                adapter.run(self.install, "Keep this prompt unchanged.")
++            stop.assert_called_once_with(service)
++            self.assertTrue(launch.call_args.kwargs["start_new_session"])
++            self.assertEqual(submit.call_args.args[:2], ("Keep this prompt unchanged.", Path.cwd()))
++            self.assertEqual(submit.call_args.args[2], launch.call_args.kwargs["env"]["DIGITALMATE_ACCESS_TOKEN"])
++            command = launch.call_args.args[0]
++            for flag in ("--hive-results", "--hive-turns", "--hive-bees", "--no-hive-bee-effects"):
++                self.assertIn(flag, command)
++            env = launch.call_args.kwargs["env"]
++            self.assertEqual(env["DIGITALMATE_CLIENT_AUTH"], "instance")
++            for key in ("DIGITALMATE_WORKSWARM_WS", "DIGITALMATE_CONFIG_FILE", "DIGITALMATE_HIVE_CONFIG",
++                        "OPENROUTER_API_KEY", "HF_TOKEN", "PYTHONPATH"):
++                self.assertNotIn(key, env)
++            for key, value in self.relay.items():
++                self.assertEqual(env[key], value)
++            state = launch.call_args.kwargs["cwd"]
++            self.assertEqual(Path(env["HOME"]), state / "home")
++            self.assertEqual(env["DIGITALMATE_WORKSWARM_TOOL_PYTHON"], str(self.install / "runtime/bin/python"))
++            self.assertFalse(state.exists(), "trial state must be removed after the service stops")
++
++    def test_local_backend_is_refused(self):
++        with patch.object(adapter.Path, "exists", return_value=False):
++            with self.assertRaisesRegex(RuntimeError, "requires --backend container"):
++                adapter.require_container()
++
++
++class ProcessCleanupTests(unittest.TestCase):
++    def test_cleanup_terminates_group_and_reaps_service_even_after_timeout(self):
++        for first_wait in (0, subprocess.TimeoutExpired("service", 15)):
++            with self.subTest(first_wait=first_wait):
++                service = Mock(pid=43210)
++                service.wait.side_effect = [first_wait, 0]
++                with patch.object(adapter.os, "killpg") as kill_group:
++                    adapter.stop(service)
++                self.assertEqual(kill_group.call_args_list, [
++                    call(43210, signal.SIGTERM), call(43210, signal.SIGKILL),
++                ])
++                self.assertEqual(service.wait.call_args_list, [call(timeout=15), call()])
++
++    def test_group_disappearing_during_cleanup_is_harmless(self):
++        service = Mock(pid=43210)
++        with patch.object(adapter.os, "killpg", side_effect=[None, ProcessLookupError]):
++            adapter.stop(service)
++        service.wait.assert_any_call()
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/.nullius/ci.py b/.nullius/ci.py
+new file mode 100644
+index 00000000..77a25622
+--- /dev/null
++++ b/.nullius/ci.py
+@@ -0,0 +1,234 @@
++"""Run Nullius against the committed CI checkout and export aggregate reports.
++
++Exit 0: gate passed; 1: gate missed; 2: setup/run failed.
++"""
++from __future__ import annotations
++
++import argparse
++import base64
++import importlib.metadata
++import io
++import json
++import math
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tarfile
++import tomllib
++
++
++PORTS = ("agent.task/v1", "agent.workspace/v1", "agent.search/v1")
++DEFAULT_MODEL = "meta/muse-spark-1.3-contributor"
++GAIA_HF_ENDPOINT = "https://huggingface.co"
++
++
++def git(source: Path, *args: str) -> bytes:
++    return subprocess.check_output(["git", "-C", str(source), *args], stderr=subprocess.PIPE)
++
++
++def catalogue_for_checkout(source: Path, destination: Path, expected_sha: str) -> str:
++    """Extract the committed adapter and replace its example pin with HEAD."""
++    source = source.resolve()
++    if Path(git(source, "rev-parse", "--show-toplevel").decode().strip()).resolve() != source:
++        raise ValueError("--source must be the Git checkout root")
++    revision = git(source, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
++    if revision != expected_sha:
++        raise ValueError("checkout HEAD does not match the workflow's expected SHA")
++    # Exclude dirty/untracked adapter code from the commit under test.
++    archive = git(source, "archive", "--format=tar", "HEAD:.nullius", "agents/digitalmate")
++    destination.mkdir(parents=True, exist_ok=False)
++    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
++        tar.extractall(destination, filter="data")
++    path = destination / "agents/digitalmate/agent.json"
++    definition = json.loads(path.read_text())
++    definition["upstream"]["tested"] = revision
++    definition["offers"], definition["proven"] = [], {}
++    # Newer product revisions install shared contracts before the service.
++    try:
++        project = tomllib.loads(git(source, "show", "HEAD:pyproject.toml").decode())
++    except subprocess.CalledProcessError:
++        project = {}
++    definition["install"]["project"] = (
++        "." if project.get("project", {}).get("name") == "digitalmate-server-contracts"
++        else "harness/personal-agent/services/agent_bridge"
++    )
++    path.write_text(json.dumps(definition, indent=2) + "\n")
++    return revision
++
++
++def gate(summary: dict, result: dict, threshold: float) -> dict:
++    reasons = []
++    rate = summary.get("adjusted_solve_rate")
++    if summary.get("error"):
++        reasons.append(summary["error"])
++    if not isinstance(rate, (int, float)) or isinstance(rate, bool) or not math.isfinite(rate) or not 0 <= rate <= 1:
++        reasons.append("No usable adjusted solve rate")
++    elif rate < threshold:
++        reasons.append(f"Adjusted solve rate {rate:.4f} is below {threshold:.4f}")
++    planned = summary.get("n_planned")
++    if not planned or summary.get("n_trials") != planned or planned != summary["limit"] * summary["repeat"]:
++        reasons.append("The requested trials did not all run")
++    if (result.get("stats") or {}).get("n_cancelled_trials", 0):
++        reasons.append("Trials were cancelled")
++    if (result.get("budget") or {}).get("stopped"):
++        reasons.append("The spending cap stopped the run")
++    return {"passed": not reasons, "threshold": threshold, "reasons": reasons}
++
++
++def write_report(out: Path, summary: dict, result: dict) -> None:
++    out.mkdir(parents=True, exist_ok=True)
++    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
++    if result:
++        (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
++    else:
++        (out / "result.json").unlink(missing_ok=True)
++    def pct(key):
++        value = summary.get(key)
++        return "unavailable" if value is None else f"{value:.1%}"
++    budget = result.get("budget") or {}
++    repeat = result.get("pass_hat_k") or {}
++    lines = [
++        "# GAIA through Nullius", "",
++        f"DigitalMate commit: `{summary.get('source_commit', 'unavailable')}`",
++        f"Nullius version: `{summary.get('nullius_version', 'unavailable')}`",
++        f"Model/provider: `{summary['model']}` / `{summary['provider']}`",
++        f"Dataset: `{summary['dataset']}`; first {summary['limit']} tasks, {summary['repeat']} trials each.",
++        "", f"Adjusted solve rate: **{pct('adjusted_solve_rate')}**; raw: {pct('raw_solve_rate')}.",
++        f"Resolved: {summary.get('n_resolved', 0)}; infrastructure errors: {summary.get('n_infra', 0)}; "
++        f"trials: {summary.get('n_trials', 0)}/{summary.get('n_planned', summary['limit'] * summary['repeat'])} planned.",
++        f"Gate: {'PASS' if summary['gate']['passed'] else 'FAIL'} (threshold {summary['gate']['threshold']:.1%}).",
++        *[f"- {reason}" for reason in summary['gate']['reasons']], "",
++        f"GAIA cap: ${summary['max_usd']}; recorded spend: {budget.get('spent_usd', 'unavailable')}; "
++        f"unsettled reservations: {budget.get('unsettled_usd', 0)}.",
++        "The GAIA cap excludes the separate conformance jobs.",
++    ]
++    if repeat:
++        lines += ["", f"Repeat metrics include {repeat.get('units')} tasks with {repeat.get('attempts')} attempts; "
++                  "tasks with errored attempts are excluded. These are not the adjusted rate.",
++                  "```json", json.dumps(repeat, indent=2), "```"]
++    (out / "report.md").write_text("\n".join(lines) + "\n")
++
++
++def run(args) -> int:
++    out, work = args.out.resolve(), args.work.resolve()
++    summary = {
++        "engine": "nullius", "model": args.model, "provider": args.provider,
++        "dataset": args.dataset, "limit": args.limit, "repeat": args.repeat, "max_usd": args.max_usd,
++        "n_trials": 0, "n_planned": args.limit * args.repeat, "n_resolved": 0, "n_infra": 0,
++        "raw_solve_rate": None, "adjusted_solve_rate": None, "pass_hat_k": None,
++    }
++    result, code, stage = {}, 2, "configuration"
++    try:
++        if args.limit < 1 or args.repeat < 1 or not math.isfinite(args.max_usd) or args.max_usd <= 0:
++            raise ValueError("limit, repeat and max-usd must be positive")
++        if not math.isfinite(args.threshold) or not 0 <= args.threshold <= 1:
++            raise ValueError("threshold must be between zero and one")
++        work.mkdir(parents=True, exist_ok=False)
++        revision = catalogue_for_checkout(args.source, work / "catalogue", args.expected_sha)
++        summary["source_commit"] = revision
++        summary["nullius_version"] = importlib.metadata.version("nullius-eval")
++        # Use the canonical gated Hub and keep installs/data inside this run.
++        standard_dir = work / "home/data/standard"
++        env = dict(os.environ, NULLIUS_HOME=str(work / "home"), NULLIUS_CATALOGUE=str(work / "catalogue"),
++                   HF_ENDPOINT=GAIA_HF_ENDPOINT, STANDARD_DIR=str(standard_dir))
++        env.pop("STANDARD_DATA_DIR", None)
++        summary["standard_dir"] = str(standard_dir)
++        # Only GAIA receives HF credentials; discard any inherited licence handoff.
++        hf_token = env.pop("HF_TOKEN", "")
++        env.pop("NULLIUS_LICENCES", None)
++        if not hf_token:
++            raise ValueError("HF_TOKEN is required for gated GAIA")
++        key = {"openrouter": "OPENROUTER_API_KEY", "openai": "OPENAI_API_KEY",
++               "anthropic": "ANTHROPIC_API_KEY", "custom": "MODEL_API_KEY"}[args.provider]
++        if not env.get(key):
++            raise ValueError(key + " is required for the selected provider")
++        agent = work / "catalogue/agents/digitalmate"
++        cli = [sys.executable, "-m", "nullius"]
++        jobs = work / "jobs"
++        def execute(command, *, command_env=env, capture=False):
++            return subprocess.run(command, env=command_env, check=True,
++                                  stdout=subprocess.PIPE if capture else None, text=capture)
++        stage = "HF endpoint validation"
++        # Check the driver's effective endpoint before installation or model calls.
++        probe = execute([sys.executable, "-c",
++                         "import json; from nullius.standard.run import data_env; print(json.dumps(data_env()))"], capture=True)
++        # Nullius omits the canonical Hub because it is the HF client's default.
++        endpoint = json.loads(probe.stdout).get("HF_ENDPOINT", GAIA_HF_ENDPOINT)
++        if endpoint != GAIA_HF_ENDPOINT:
++            raise ValueError("Nullius did not preserve the configured HF_ENDPOINT")
++        summary["hf_endpoint"] = GAIA_HF_ENDPOINT
++        requirement = args.source / ".nullius/nullius-requirement.txt"
++        if requirement.is_file():
++            summary["nullius_requirement"] = git(args.source, "show", "HEAD:.nullius/nullius-requirement.txt").decode().strip()
++        stage = "catalogue validation"
++        execute([*cli, "standard", "check", str(agent / "agent.json")])
++        stage = "product installation"
++        setup_env = {k: v for k, v in env.items() if k not in
++                     {"OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MODEL_API_KEY"}}
++        execute([sys.executable, str(agent / "prepare.py"), "--source", str(args.source.resolve())], command_env=setup_env)
++        stage = "port conformance"
++        conformance_error = None
++        try:
++            execute([*cli, "standard", "conform", "digitalmate", "--model", args.model,
++                     "--provider", args.provider, "--backend", "container", "--jobs", str(jobs),
++                     "--stamp", "ci-proof", *[arg for port in PORTS for arg in ("--port", port)]])
++        except subprocess.CalledProcessError as error:
++            conformance_error = error
++        definition = json.loads((agent / "agent.json").read_text())
++        summary["proofs"] = definition.get("proven", {})
++        if not set(PORTS).issubset(definition.get("offers", [])):
++            missing = sorted(set(PORTS) - set(definition.get("offers", [])))
++            raise ValueError("The current DigitalMate commit did not prove: " + ", ".join(missing))
++        if conformance_error is not None:
++            raise conformance_error
++        stage = "GAIA execution"
++        gaia_env = dict(env, NULLIUS_LICENCES=base64.b64encode(json.dumps({
++            "HF_TOKEN": base64.b64encode(hf_token.encode()).decode(),
++        }).encode()).decode())
++        price = args.price or ("0.10,0.20,0.002" if args.model == DEFAULT_MODEL else "")
++        command = [*cli, "standard", "run", "gaia", "digitalmate", "--model", args.model,
++                   "--provider", args.provider, "--dataset", args.dataset, "--limit", str(args.limit),
++                   "--repeat", str(args.repeat), "-j", "1", "--max-usd", str(args.max_usd),
++                   "--backend", "container", "--jobs", str(jobs), "--name", "gaia"]
++        if price:
++            command += ["--price", args.model + "=" + price]
++        execute(command, command_env=gaia_env)
++        stage = "result export"
++        result = json.loads((jobs / "gaia/result.json").read_text())
++        exported = json.loads(execute([*cli, "runs", "show", str(jobs), "gaia", "--json"], capture=True).stdout)
++        # Do not upload per-trial text/attachments from the gated dataset.
++        for name in ("n_trials", "n_planned", "n_resolved", "n_infra", "counts", "raw_solve_rate", "adjusted_solve_rate"):
++            summary[name] = exported.get(name)
++        summary["pass_hat_k"] = result.get("pass_hat_k")
++        summary["budget"] = result.get("budget")
++        code = 0
++    except (ValueError, OSError, subprocess.CalledProcessError, importlib.metadata.PackageNotFoundError) as error:
++        # Leave child output in workflow logs; it may contain gated task data.
++        summary["error"] = str(error) if isinstance(error, ValueError) else f"{stage} failed ({type(error).__name__})"
++        print("Nullius CI: " + summary["error"], file=sys.stderr)
++    finally:
++        summary["gate"] = gate(summary, result, args.threshold)
++        write_report(out, summary, result)
++    return code if code else (0 if summary["gate"]["passed"] else 1)
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--source", type=Path, default=Path.cwd())
++    parser.add_argument("--expected-sha", default=os.environ.get("GITHUB_SHA"), required=not os.environ.get("GITHUB_SHA"))
++    parser.add_argument("--work", type=Path, required=True)
++    parser.add_argument("--out", type=Path, required=True)
++    parser.add_argument("--model", default=os.environ.get("GAIA_MODEL") or DEFAULT_MODEL)
++    parser.add_argument("--provider", choices=("openrouter", "openai", "anthropic", "custom"), default=os.environ.get("GAIA_PROVIDER") or "openrouter")
++    parser.add_argument("--dataset", default=os.environ.get("GAIA_DATASET") or "gaia-validation-level1")
++    parser.add_argument("--limit", type=int, default=6)
++    parser.add_argument("--repeat", type=int, default=3)
++    parser.add_argument("--max-usd", type=float, default=os.environ.get("GAIA_MAX_USD") or "1")
++    parser.add_argument("--threshold", type=float, default=0)
++    parser.add_argument("--price", default=os.environ.get("GAIA_PRICE") or "")
++    return run(parser.parse_args())
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/.nullius/tests/test_ci.py b/.nullius/tests/test_ci.py
+new file mode 100644
+index 00000000..f44e3539
+--- /dev/null
++++ b/.nullius/tests/test_ci.py
+@@ -0,0 +1,304 @@
++"""CI measures the requested Git commit and gates on usable adjusted results."""
++from __future__ import annotations
++
++import argparse
++import base64
++from contextlib import redirect_stderr
++import importlib.util
++import io
++import json
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++from unittest.mock import patch
++
++
++SPEC = importlib.util.spec_from_file_location("nullius_ci", Path(__file__).resolve().parents[1] / "ci.py")
++assert SPEC is not None and SPEC.loader is not None
++ci = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(ci)
++
++
++class CheckoutFixture(unittest.TestCase):
++    def setUp(self):
++        temporary = tempfile.TemporaryDirectory(prefix="nullius-ci-test-")
++        self.addCleanup(temporary.cleanup)
++        self.root = Path(temporary.name)
++        self.source = self.root / "checkout"
++        self.source.mkdir()
++        self.git("init", "--quiet", "--initial-branch=main")
++        self.agent = self.source / ".nullius/agents/digitalmate"
++        self.agent.mkdir(parents=True)
++        self.definition = {
++            "key": "digitalmate",
++            "upstream": {"repository": "https://example.invalid/DigitalMate", "tested": "0" * 40},
++            "install": {"project": "stale-project"},
++            "offers": list(ci.PORTS),
++            "proven": {port: {"passed": "old proof"} for port in ci.PORTS},
++        }
++        (self.agent / "agent.json").write_text(json.dumps(self.definition))
++        (self.agent / "run.py").write_text("# committed adapter\n")
++        (self.agent / "prepare.py").write_text("# committed setup\n")
++        self.commit()
++
++    def git(self, *args):
++        return subprocess.check_output(["git", "-C", str(self.source), *args], stderr=subprocess.PIPE).decode().strip()
++
++    def commit(self):
++        self.git("add", ".")
++        self.git("-c", "user.name=CI test", "-c", "user.email=ci-test@example.invalid",
++                 "commit", "--quiet", "-m", "fixture")
++        self.head = self.git("rev-parse", "HEAD")
++
++    def catalogue(self, destination="catalogue"):
++        target = self.root / destination
++        revision = ci.catalogue_for_checkout(self.source, target, self.head)
++        definition = json.loads((target / "agents/digitalmate/agent.json").read_text())
++        return target, revision, definition
++
++
++class SourceRevisionTests(CheckoutFixture):
++    def test_actual_head_replaces_example_pin_and_clears_previous_proofs(self):
++        _, revision, definition = self.catalogue()
++        self.assertEqual(revision, self.head)
++        self.assertEqual(definition["upstream"]["tested"], self.head)
++        self.assertEqual(definition["offers"], [])
++        self.assertEqual(definition["proven"], {})
++        self.assertEqual(definition["install"]["project"], "harness/personal-agent/services/agent_bridge")
++        self.assertEqual(json.loads((self.agent / "agent.json").read_text()), self.definition)
++
++    def test_mismatched_expected_commit_fails_before_creating_catalogue(self):
++        target = self.root / "wrong-sha"
++        with self.assertRaisesRegex(ValueError, "HEAD does not match"):
++            ci.catalogue_for_checkout(self.source, target, "f" * 40)
++        self.assertFalse(target.exists())
++
++    def test_adapter_and_packaging_come_from_commit_not_dirty_worktree(self):
++        (self.agent / "run.py").write_text("# dirty adapter that must not run\n")
++        (self.agent / "untracked.py").write_text("# not part of HEAD\n")
++        (self.source / "pyproject.toml").write_text('[project]\nname = "digitalmate-server-contracts"\n')
++        target, _, definition = self.catalogue()
++        self.assertEqual((target / "agents/digitalmate/run.py").read_text(), "# committed adapter\n")
++        self.assertFalse((target / "agents/digitalmate/untracked.py").exists())
++        self.assertEqual(definition["install"]["project"], "harness/personal-agent/services/agent_bridge")
++
++    def test_new_commit_uses_root_contracts_and_its_own_revision(self):
++        previous = self.head
++        (self.source / "pyproject.toml").write_text('[project]\nname = "digitalmate-server-contracts"\n')
++        self.commit()
++        _, revision, definition = self.catalogue()
++        self.assertNotEqual(revision, previous)
++        self.assertEqual(revision, self.head)
++        self.assertEqual(definition["install"]["project"], ".")
++
++    def test_unrelated_root_project_does_not_change_product_installation(self):
++        (self.source / "pyproject.toml").write_text('[project]\nname = "unrelated-tools"\n')
++        self.commit()
++        _, _, definition = self.catalogue()
++        self.assertEqual(definition["install"]["project"], "harness/personal-agent/services/agent_bridge")
++
++    def test_nested_source_is_rejected_instead_of_resolving_another_checkout(self):
++        with self.assertRaisesRegex(ValueError, "checkout root"):
++            ci.catalogue_for_checkout(self.agent, self.root / "nested", self.head)
++
++
++class GateTests(unittest.TestCase):
++    def summary(self, **changes):
++        return {"limit": 2, "repeat": 3, "n_trials": 6, "n_planned": 6,
++                "n_resolved": 3, "n_infra": 1, "raw_solve_rate": 0.5,
++                "adjusted_solve_rate": 0.6, **changes}
++
++    def test_adjusted_rate_controls_gate_not_raw_or_repeat_headlines(self):
++        result = {"pass_hat_k": {"units": 1, "attempts": 3, "1": 1.0, "3": 1.0}}
++        self.assertTrue(ci.gate(self.summary(), result, 0.55)["passed"])
++        failed = ci.gate(self.summary(), result, 0.7)
++        self.assertFalse(failed["passed"])
++        self.assertEqual(len(failed["reasons"]), 1)
++        self.assertIn("Adjusted solve rate", failed["reasons"][0])
++        summary = self.summary(n_infra=2, raw_solve_rate=0.5, adjusted_solve_rate=0.75)
++        self.assertTrue(ci.gate(summary, {}, 0.7)["passed"])
++
++    def test_invalid_or_missing_rate_is_never_a_pass_even_with_zero_threshold(self):
++        for value in (None, float("nan"), float("inf"), True, "0.8", -0.1, 1.1):
++            with self.subTest(value=value):
++                decision = ci.gate(self.summary(adjusted_solve_rate=value), {}, 0)
++                self.assertFalse(decision["passed"])
++                self.assertIn("No usable adjusted solve rate", decision["reasons"])
++
++    def test_zero_threshold_allows_a_valid_zero_score(self):
++        self.assertTrue(ci.gate(self.summary(adjusted_solve_rate=0.0), {}, 0)["passed"])
++
++    def test_partial_or_smaller_than_requested_run_cannot_pass(self):
++        for changes in ({"n_trials": 5}, {"n_trials": 3, "n_planned": 3}, {"n_trials": 0, "n_planned": 0}):
++            with self.subTest(changes=changes):
++                decision = ci.gate(self.summary(**changes), {}, 0)
++                self.assertFalse(decision["passed"])
++                self.assertIn("The requested trials did not all run", decision["reasons"])
++
++    def test_budget_stop_or_cancellation_cannot_be_hidden_by_a_high_score(self):
++        for result, reason in (({"budget": {"stopped": True}}, "The spending cap stopped the run"),
++                               ({"stats": {"n_cancelled_trials": 1}}, "Trials were cancelled")):
++            with self.subTest(result=result):
++                decision = ci.gate(self.summary(adjusted_solve_rate=1), result, 0)
++                self.assertFalse(decision["passed"])
++                self.assertIn(reason, decision["reasons"])
++
++    def test_setup_error_cannot_pass_with_leftover_usable_metrics(self):
++        decision = ci.gate(self.summary(error="setup failed"), {}, 0)
++        self.assertFalse(decision["passed"])
++        self.assertIn("setup failed", decision["reasons"])
++
++
++class OrchestrationTests(CheckoutFixture):
++    def args(self, threshold=0.55):
++        return argparse.Namespace(
++            source=self.source, expected_sha=self.head, work=self.root / "work", out=self.root / "report",
++            model=ci.DEFAULT_MODEL, provider="openrouter", dataset="gaia-validation-level1",
++            limit=2, repeat=3, max_usd=1.0, threshold=threshold, price="",
++        )
++
++    def execute(self, args, *, prove=True, conformance_exit=0, forwarded_endpoint=None, **inherited_env):
++        commands = []
++        original_run = subprocess.run
++        result = {
++            "n_total_trials": 6, "stats": {"n_completed_trials": 5, "n_errored_trials": 1, "n_cancelled_trials": 0},
++            "pass_hat_k": {"units": 1, "attempts": 3, "1": 1.0, "3": 1.0, "at": {"3": 1.0}},
++            "budget": {"max_usd": 1.0, "spent_usd": 0.026, "stopped": False},
++        }
++        exported = {
++            "n_trials": 6, "n_planned": 6, "n_resolved": 3, "n_infra": 1,
++            "raw_solve_rate": 0.5, "adjusted_solve_rate": 0.6,
++            "counts": {"resolved": 3, "failed_verification": 2, "api_error": 1},
++            "trials": [{"private_task_text": "gated task text must not be uploaded"}],
++        }
++
++        def child(command, **kwargs):
++            if command[0] == "git":
++                return original_run(command, **kwargs)
++            env = dict(kwargs["env"])
++            commands.append((list(command), env))
++            if "conform" in command and prove:
++                path = Path(env["NULLIUS_CATALOGUE"]) / "agents/digitalmate/agent.json"
++                definition = json.loads(path.read_text())
++                definition.update(offers=list(ci.PORTS), proven={port: {"passed": "fixture"} for port in ci.PORTS})
++                path.write_text(json.dumps(definition))
++            if "conform" in command and conformance_exit:
++                raise subprocess.CalledProcessError(conformance_exit, command)
++            if "run" in command and "gaia" in command:
++                job = args.work / "jobs/gaia"
++                job.mkdir(parents=True)
++                (job / "result.json").write_text(json.dumps(result))
++            stdout = json.dumps(exported) if "show" in command else ""
++            if "-c" in command:
++                stdout = json.dumps({"HF_ENDPOINT": forwarded_endpoint} if forwarded_endpoint else {})
++            return subprocess.CompletedProcess(command, 0, stdout=stdout)
++
++        env = {"PATH": os.environ.get("PATH", os.defpath), "HF_TOKEN": "fixture-hf-secret",
++               "OPENROUTER_API_KEY": "fixture-provider-secret", "NULLIUS_LICENCES": "stale handoff",
++               **{key: str(value) for key, value in inherited_env.items()}}
++        with patch.dict(ci.os.environ, env, clear=True), \
++                patch.object(ci.importlib.metadata, "version", return_value="0.1.1"), \
++                patch.object(ci.subprocess, "run", side_effect=child), redirect_stderr(io.StringIO()):
++            code = ci.run(args)
++        return code, commands
++
++    def test_current_checkout_and_secrets_flow_through_supported_nullius_commands(self):
++        args = self.args()
++        code, commands = self.execute(args)
++        self.assertEqual(code, 0)
++        setup = next((command, env) for command, env in commands if any(part.endswith("prepare.py") for part in command))
++        self.assertEqual(setup[0][-2:], ["--source", str(self.source.resolve())])
++        self.assertNotIn("OPENROUTER_API_KEY", setup[1])
++        gaia = next((command, env) for command, env in commands if "run" in command and "gaia" in command)
++        for command, env in commands:
++            self.assertNotIn("HF_TOKEN", env)
++            self.assertEqual(env["NULLIUS_HOME"], str(args.work / "home"))
++            self.assertEqual(env["STANDARD_DIR"], str(args.work / "home/data/standard"))
++            if command != gaia[0]:
++                self.assertNotIn("NULLIUS_LICENCES", env)
++        handoff = json.loads(base64.b64decode(gaia[1]["NULLIUS_LICENCES"]))
++        self.assertEqual(base64.b64decode(handoff["HF_TOKEN"]).decode(), "fixture-hf-secret")
++        for flag, value in (("--limit", "2"), ("--repeat", "3"), ("--max-usd", "1.0"), ("--backend", "container")):
++            self.assertEqual(gaia[0][gaia[0].index(flag) + 1], value)
++        definition = json.loads((args.work / "catalogue/agents/digitalmate/agent.json").read_text())
++        self.assertEqual(definition["upstream"]["tested"], self.head)
++        summary = json.loads((args.out / "summary.json").read_text())
++        self.assertEqual(summary["source_commit"], self.head)
++        self.assertEqual(summary["adjusted_solve_rate"], 0.6)
++        self.assertEqual(summary["raw_solve_rate"], 0.5)
++        artifact_text = "".join(p.read_text() for p in args.out.iterdir())
++        for private in ("fixture-hf-secret", "fixture-provider-secret", "gated task text must not be uploaded"):
++            self.assertNotIn(private, artifact_text)
++
++    def test_adjusted_threshold_failure_is_distinct_from_setup_failure(self):
++        code, _ = self.execute(self.args(threshold=0.7))
++        self.assertEqual(code, 1)
++        summary = json.loads((self.root / "report/summary.json").read_text())
++        self.assertNotIn("error", summary)
++        self.assertFalse(summary["gate"]["passed"])
++
++    def test_inherited_mirror_is_overridden_for_gaia(self):
++        args = self.args()
++        code, commands = self.execute(args, HF_ENDPOINT="https://hf-mirror.com/")
++        self.assertEqual(code, 0)
++        gaia = next(env for command, env in commands if "run" in command and "gaia" in command)
++        self.assertEqual(gaia["HF_ENDPOINT"], "https://huggingface.co")
++        self.assertEqual(json.loads((args.out / "summary.json").read_text())["hf_endpoint"], "https://huggingface.co")
++
++    def test_unexpected_mirror_stops_before_installation_or_model_calls(self):
++        args = self.args()
++        code, commands = self.execute(args, HF_ENDPOINT="https://huggingface.co", forwarded_endpoint="https://hf-mirror.com")
++        self.assertEqual(code, 2)
++        self.assertEqual(len(commands), 1)
++        summary = json.loads((args.out / "summary.json").read_text())
++        self.assertIn("did not preserve", summary["error"])
++
++    def test_explicit_canonical_endpoint_is_also_accepted(self):
++        code, _ = self.execute(self.args(), forwarded_endpoint="https://huggingface.co")
++        self.assertEqual(code, 0)
++
++    def test_inherited_cache_paths_cannot_escape_the_per_run_home(self):
++        cache = self.root / "runner-cache"
++        for index in range(2):
++            args = self.args()
++            args.work = self.root / f"work-{index}"
++            args.out = self.root / f"report-{index}"
++            code, commands = self.execute(args, STANDARD_DIR=cache, STANDARD_DATA_DIR=cache / "datasets")
++            self.assertEqual(code, 0)
++            self.assertTrue(any("conform" in command for command, _ in commands))
++            for _, env in commands:
++                self.assertEqual(env["STANDARD_DIR"], str(args.work / "home/data/standard"))
++                self.assertNotIn("STANDARD_DATA_DIR", env)
++                self.assertEqual(env["NULLIUS_HOME"], str(args.work / "home"))
++                self.assertEqual(env["NULLIUS_CATALOGUE"], str(args.work / "catalogue"))
++            summary = json.loads((args.out / "summary.json").read_text())
++            self.assertEqual(summary["standard_dir"], str(args.work / "home/data/standard"))
++
++    def test_missing_proof_prevents_any_gaia_execution_and_reports_failure(self):
++        args = self.args()
++        args.out.mkdir()
++        (args.out / "result.json").write_text('{"id": "stale previous run"}')
++        code, commands = self.execute(args, prove=False)
++        self.assertEqual(code, 2)
++        self.assertFalse(any("run" in command and "gaia" in command for command, _ in commands))
++        summary = json.loads((args.out / "summary.json").read_text())
++        self.assertIsNone(summary["adjusted_solve_rate"])
++        self.assertIn("did not prove", summary["error"])
++        self.assertFalse(summary["gate"]["passed"])
++        self.assertFalse((args.out / "result.json").exists())
++
++    def test_conformance_failure_reports_missing_ports_and_installed_release(self):
++        args = self.args()
++        code, commands = self.execute(args, prove=False, conformance_exit=1)
++        self.assertEqual(code, 2)
++        self.assertFalse(any("gaia" in command and "run" in command for command, _ in commands))
++        summary = json.loads((args.out / "summary.json").read_text())
++        self.assertIn("agent.workspace/v1", summary["error"])
++        self.assertEqual(summary["proofs"], {})
++        self.assertIn("Nullius version: `0.1.1`", (args.out / "report.md").read_text())
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+
+
+From bce134bdcc6131969dea496adc87f2dd9a7954f3 Mon Sep 17 00:00:00 2001
+From: Etienne Filhol <etienne.filhol@hotmail.fr>
+Date: Tue, 17 Nov 2026 23:27:14 +0100
+Subject: [PATCH 3/5] feat(hive): bind isolated instances to authorized project
+ workspaces
+
+---
+ docs/UPDATES.md                               |   8 +
+ .../hive-project-workspace-v1.pptx            | Bin 0 -> 27072 bytes
+ .../contracts/hive-project-workspace.md       | 141 +++++++++++++++
+ .../contracts/hive-tool-access-1749.md        |   7 +
+ .../src/server_engine/hive_bee_tools.py       |   3 +-
+ .../tests/test_hive_project_workspace.py      |  53 ++++++
+ .../src/dm_hive_tools/config/bee_prompt.toml  |   9 +
+ temp/hive-tools/src/dm_hive_tools/prompt.py   |  10 +-
+ .../hive-tools/src/dm_hive_tools/workspace.py | 167 +++++++++++++++++-
+ .../tests/test_hive_tools_project.py          | 158 +++++++++++++++++
+ 10 files changed, 547 insertions(+), 9 deletions(-)
+ create mode 100644 docs/assets/feature-design/hive-project-workspace-v1.pptx
+ create mode 100644 docs/implementations/contracts/hive-project-workspace.md
+ create mode 100644 harness/personal-agent/services/agent_bridge/tests/test_hive_project_workspace.py
+ create mode 100644 temp/hive-tools/tests/test_hive_tools_project.py
+
+diff --git a/docs/UPDATES.md b/docs/UPDATES.md
+index ac3365e5..ee48e02c 100644
+--- a/docs/UPDATES.md
++++ b/docs/UPDATES.md
+@@ -495,3 +495,11 @@ link to the owning current document before relying on an old decision or result.
+   legacy callers in `temp/<feature>/ownership.json`, and no longer edits the
+   module inventory. See the [transition rules](../temp/AGENTS.md) and the
+   [architecture gate](implementations/migration/architecture-gate.md#transition-features-under-temp).
++
++## 2026-11-17 — Hive project workspace candidate (#699)
++
++[Project workspace v1](implementations/contracts/hive-project-workspace.md)
++proposes a local operator provisioning command for a fresh isolated instance;
++current Hive tools use the selected folder through their owning Workspace.
++Default task isolation remains. Maintainer design acceptance and full-service
++acceptance are pending; this does not deliver legacy `room.project` or UI scope.
+diff --git a/docs/assets/feature-design/hive-project-workspace-v1.pptx b/docs/assets/feature-design/hive-project-workspace-v1.pptx
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ed6d9067948aaa70d430621ff19f40753afd794
+GIT binary patch
+literal 27072
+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
+HZoK;s%znG#
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/implementations/contracts/hive-project-workspace.md b/docs/implementations/contracts/hive-project-workspace.md
+new file mode 100644
+index 00000000..edf00263
+--- /dev/null
++++ b/docs/implementations/contracts/hive-project-workspace.md
+@@ -0,0 +1,141 @@
++# Hive project workspace v1 — proposed (#698 / #699)
++
++Status: implementation candidate, **maintainer design acceptance pending before
++merge**. This versioned specification follows the architecture change review
++sections (problem, authority, component/sequence, contracts, alternatives,
++acceptance, migration). It changes the tool workspace permission and recovery
++contract; it is not an accepted ADR or a claim that #698's UI/API scope is done.
++The maintainer must link the design from the Issue, complete the required design
++review and record accepted scope through change control.
++
++[Template-based review draft](../../assets/feature-design/hive-project-workspace-v1.pptx)
++uses the same D-PW-1 / S-PW-1 / C-PW / T-PW-1 identifiers.
++
++## Problem and decision D-PW-1
++
++Current Hive calls `execute_bound_claim` / `execute_bound_queued`, which open a
++nonpersistent bound WorkSwarm session. The tools are routed by Host to
++`TaskWorkspaces`, not WorkSwarm's native `project_dir`. Legacy `room.project` /
++`Task.project_path` does not authorize a Hive folder. The old PR's Bridge fix
++cannot deliver file work through this caller.
++
++Provide one **operator-authorized project per isolated service instance**.
++Provision a new state directory offline, then start the ordinary service against
++it. All users/conversations/Bees admitted to that instance share the project;
++operate it for one authorized trust domain (one trial is a suitable instance).
++There is no per-message selector or multi-tenant project ACL in this candidate.
++Default instances retain per-task hashed work directories unchanged.
++
++## Authority and owner C-PW-1
++
++The operator has local filesystem authority and must authorize the selected
++existing absolute directory. Prompts, HTTP parameters, model arguments and
++legacy `project_path` cannot set or change it. `dm_hive_tools.workspace` is the
++sole binding writer and resolver. Store still owns tasks/sessions/results; no
++Store writes, WorkSwarm project registry changes, new loop or adapter file copies
++are introduced. No exported symbol, dependency or ownership-manifest change is
++needed: existing `build_tools`, `TaskWorkspaces`, `Workspace` and providers carry
++this behavior. A future public per-task selection API requires its own reviewed
++foundation/authority contract before consumers merge.
++
++## Operator interface C-PW-2
++
++With the supported Bridge installation's Python:
++
++```sh
++python -m dm_hive_tools.workspace \
++  --state-dir /absolute/new-service-state \
++  --project-dir /absolute/authorized-project
++python -m server_engine.engine_cli serve --workspace /absolute/new-service-state \
++  --hive-results --hive-turns --hive-bees --hive-bee-effects
++```
++
++These flags enable Home, Beebou turns, owned Bees and journaled file effects;
++the bundled defaults alone do not start this flow. Supply ordinary service
++authentication/model configuration separately. The
++parent directory of state must exist, but state itself **must not exist**, even
++if empty. Relative, missing and non-directory projects and any overlap between
++project and service state are refused. Symlink input is resolved once; its
++canonical target is authorized. Later alias changes do not retarget the binding.
++Do not expose a broad home or filesystem root. Normal existing shell capability
++is not an OS sandbox: file tools enforce Workspace boundaries, but Bash retains
++its existing host-process authority. Use an isolated OS/container account for
++untrusted commands; this change does not claim shell confinement.
++
++Provisioning writes private `.hive-project/binding.json` (version, canonical
++root, device, inode) and a matching SHA-256 seal inside state. The seal detects
++incomplete or accidental record changes, not malicious writes by the operator.
++Exclusive state creation prevents adoption of prior Store results, sessions or
++unknown effects. An interrupted provision fails closed when its record is
++incomplete; do not start it or retry into it, choose a fresh state directory.
++A successful provisioning exit is required before starting the service.
++
++## Flow S-PW-1
++
++Operator -> workspace CLI -> new state + sealed binding
++
++Authenticated Home -> Beebou -> Plugin Gateway -> AgentCoreToolProvider ->
++TaskWorkspaces.shared_read(tasks_dir) -> selected Workspace (read-only)
++
++Home -> Beebou dispatch -> Host claim -> Worker bound runtime session -> Host
++Bee tool/effect gate -> AgentCoreEffectProvider -> TaskWorkspaces.for_task ->
++selected Workspace -> existing agent-core file tool / WorkspaceFs -> fd operation
++
++The Host selects a project-specific Bee note to inspect and preserve existing
++files and explain sharing between tasks. Default task instructions stay unchanged.
++Both existing production adapters call `build_tools(state)` and read the same
++binding. Beebou's task read root becomes the project root; skills keep their
++separate state-owned roots. Bee writes remain journaled by Host with existing
++once-per-operation receipts. The runtime lane/session identity stays unchanged:
++its entire state instance is permanently bound to one project. Same instance
++restart/reconnect retains that binding. Another project requires another fresh
++instance, so it cannot see or reconcile the first instance's effects/results.
++Two independently provisioned instances pointing at the same project deliberately
++share files but do not share effect identities; concurrent editing is not
++serialized across instances.
++
++## Isolation and failures C-PW-3
++
++Project descriptors open from `/`, component by component with `O_NOFOLLOW`, and
++check the provisioned device/inode before use. Every file operation and receipt
++lookup revalidates the record and root. Replacement by another directory or a
++symlink, missing root, malformed/missing record, seal mismatch or live config
++drift refuses access/reconciliation, rather than silently falling back or
++replaying into a new folder. Restore the original directory and intact state to
++resume, or use a new instance. In-flight operations already holding a descriptor
++remain tied to the originally authorized object if renamed; this is not a
++transaction against concurrent host administrator moves. Host-state deletion or
++manual rewriting of both record and seal is unsupported; never transplant or
++reuse state with another project. Inode numbers are filesystem identities, not a
++cryptographic defense against malicious host administrators/inode reuse.
++
++The existing traversal, symlink, hardlink, special-file and atomic-edit guards
++remain authoritative. Attachments remain owner-held, read-only virtual
++`inputs/<source>/<file>` entries with live holds checked; this prefix shadows a
++project directory named `inputs` on reads as before. Receipts, binding metadata,
++Store and runtime state remain outside the selected tree. No receipt is copied
++into that tree. Read/write tool arguments cannot grant another host path.
++
++## Alternatives and rollback
++
++Native WorkSwarm project binding misses Host tools. Copying or symlinking into
++private task trees breaks same-folder semantics and/or owner safeguards.
++Per-task UI selection needs new authority and durable task-binding contracts;
++instance provisioning delivers the bounded headless case using current owners.
++
++Stop the instance to withdraw its authority. Keep its state intact for recovery;
++start a new unbound instance for default behavior. Do not downgrade a project
++instance to a version that ignores this record and do not delete the record to
++"unbind" it. Project file edits survive rollback and are not automatically undone.
++
++## Verification T-PW-1
++
++`temp/hive-tools/tests/test_hive_tools_project.py` exercises provisioning, actual
++read/write/edit providers, Beebou visibility, restart receipt replay, different
++instance receipt separation, default isolation, canonical aliases, root drift,
++metadata failures, attachment holds and traversal/link denial. Host lane and
++attachment authority are controlled fixtures; agent-core file tools and workspace
++owner are real. See the linked verification record for commands, exact source,
++packaging, failures and unrun service/device checks. This candidate does not
++claim the legacy room API, HarmonyOS project selection, GAIA scores or live model
++acceptance, and uses `Related to #698` rather than closing its broader scope.
+diff --git a/docs/implementations/contracts/hive-tool-access-1749.md b/docs/implementations/contracts/hive-tool-access-1749.md
+index 981c9edb..fb365f3a 100644
+--- a/docs/implementations/contracts/hive-tool-access-1749.md
++++ b/docs/implementations/contracts/hive-tool-access-1749.md
+@@ -122,3 +122,10 @@ Global Memory 读取（#1788）：`native_search_memory` / `native_read_memory`
+ - **空 Task。** 绑定通道时 `prepare_lane` 创建任务工作目录；绑定的读取也以 `create=True` 打开，没有文件的 Task 列为空目录而不是拒绝。
+ - **拒绝原因类。** 读取拒绝返回 `Document unavailable (<class>).` 与 `{"status": "refused", "reason": <class>}`，类为 `outside_workspace`、`not_found`、`no_active_run`、`unavailable_on_host`（另有 `invalid_arguments` 用于参数策略）。原因类不含文件内容、Host 路径或其他 Task 名。
+ - **交付名。** 暴露给模型的名字统一为 `deliver_file`，并且使用 Host 处理器自己的说明与参数（只有一个任务相对的 `path`），不沿用运行时别名卡片的 `abs_file_path_list` / `target_channels`；Host 在 rail 策略的 `faces` 中下发每个带别名的 Host 工具的说明与参数，没有 face 的别名保持原名；运行时只注册了别名 `send_file_to_user` 时，rail 在 `before_tool_call` 把名字改回已注册的别名，调用仍走 Host gate、运行时不执行。
++
++## Proposed isolated project binding (#699)
++
++The [Hive project workspace v1 candidate](hive-project-workspace.md) proposes an
++operator-provisioned fresh instance whose Beebou reads and Bee file tools use one
++authorized project. Defaults retain task isolation; attachments and receipts
++remain in service state. Permission/recovery acceptance is pending before merge.
+diff --git a/harness/personal-agent/services/agent_bridge/src/server_engine/hive_bee_tools.py b/harness/personal-agent/services/agent_bridge/src/server_engine/hive_bee_tools.py
+index cdee52d2..91257949 100644
+--- a/harness/personal-agent/services/agent_bridge/src/server_engine/hive_bee_tools.py
++++ b/harness/personal-agent/services/agent_bridge/src/server_engine/hive_bee_tools.py
+@@ -115,7 +115,8 @@ def bee_host_tools(adapter, services=None, *, declared_services: frozenset[str]
+     listed = {spec.name for spec in specs if spec.input_schema is not None}
+     if listed & set(policy["faces"]):
+         raise ValueError("a Host-listed Bee tool cannot also carry a rail face")
+-    return BeeHostTools(provider, specs, policy, bee_turn_note())
++    return BeeHostTools(provider, specs, policy,
++                        bee_turn_note(project_bound=tools.workspaces.project_bound))
+ 
+ 
+ def _host_face(handlers, name: str) -> dict:
+diff --git a/harness/personal-agent/services/agent_bridge/tests/test_hive_project_workspace.py b/harness/personal-agent/services/agent_bridge/tests/test_hive_project_workspace.py
+new file mode 100644
+index 00000000..1c61efa7
+--- /dev/null
++++ b/harness/personal-agent/services/agent_bridge/tests/test_hive_project_workspace.py
+@@ -0,0 +1,53 @@
++"""Installed production tool assembly and Beebou Gateway over an operator-provisioned project."""
++import asyncio
++import json
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++from types import SimpleNamespace
++import unittest
++
++from server.agent_service.registry.proxy import ImplementationRef, Profile, RegistryProxy
++from server_engine.hive_bee_tools import bee_host_tools
++from server_engine.hive_beebou_agentcore import BeebouHostTools
++
++
++class ProjectAssemblyTests(unittest.TestCase):
++    def test_selected_folder_is_visible_through_both_production_adapters(self):
++        with tempfile.TemporaryDirectory() as folder:
++            base = Path(folder).resolve()
++            project, state = base / 'project', base / 'state'
++            project.mkdir()
++            (project / 'calc.py').write_text('answer = 1\n')
++            subprocess.run([sys.executable, '-B', '-m', 'dm_hive_tools.workspace',
++                            '--state-dir', str(state), '--project-dir', str(project)],
++                           check=True, capture_output=True)
++            host = bee_host_tools(SimpleNamespace(workspace=state))
++            self.assertIn('shared by tasks', host.task_note)
++            self.assertIn('Inspect existing files', host.task_note)
++            self.assertNotIn('starts empty', host.task_note)
++            default = base / 'default'; default.mkdir()
++            self.assertIn('starts empty', bee_host_tools(SimpleNamespace(workspace=default)).task_note)
++            scope = SimpleNamespace(workspace_id='room', principal_id='owner')
++            task = SimpleNamespace(task_ref='task', bee_id='bee', session_ref='bee-session')
++            host.provider.attach_lanes(lambda runtime: (scope, task, None) if runtime == 'runtime' else None)
++            self.assertIn('write_file', host.names)
++            self.assertIn('answer = 1', asyncio.run(host.provider.reader('read_file').read(
++                scope, task, None, {'file_path': 'calc.py'})))
++            asyncio.run(host.provider.bound_effect('edit_file')('runtime', 'task', 'edit',
++                {'file_path': 'calc.py', 'old_string': '1', 'new_string': '42'}))
++            self.assertEqual((project / 'calc.py').read_text(), 'answer = 42\n')
++            registry = RegistryProxy()
++            core, model = ImplementationRef('core', 'beebou', '1'), ImplementationRef('model', 'fixture', '1')
++            registry.register(core, object(), identity=b'core', ready=lambda: True)
++            registry.register(model, object(), identity=b'model', ready=lambda: True)
++            beebou = BeebouHostTools(registry, Profile(core, model, ()), state,
++                                    turn=lambda: (scope, 'beebou-session'))
++            result = beebou.dispatch('read_file', {'file_path': 'calc.py'})
++            self.assertEqual(result['status'], 'ok')
++            self.assertIn('answer = 42', result['content'])
++            names = {schema['function']['name'] for schema in beebou.provider.schemas()}
++            self.assertIn('read_file', names)
++            self.assertNotIn('write_file', names)
++            self.assertNotIn(str(state), json.dumps(result))
+diff --git a/temp/hive-tools/src/dm_hive_tools/config/bee_prompt.toml b/temp/hive-tools/src/dm_hive_tools/config/bee_prompt.toml
+index 92fd1fc4..f06017d4 100644
+--- a/temp/hive-tools/src/dm_hive_tools/config/bee_prompt.toml
++++ b/temp/hive-tools/src/dm_hive_tools/config/bee_prompt.toml
+@@ -47,3 +47,12 @@ undo_change = "Undo one actual authored change if unaffected by later edits; rec
+ ack_notification = "Dismiss one existing stage_ready notice by ID; acknowledgement executes no work."
+ save_tasks = "Save meaningful plan tasks: full set by default, partial=true for bounded patches. Read full fields/examples first."
+ set_task_status = "Record actual task work/status with current task revision and waiting reason; full help covers execution/Stage rules."
++
++
++# Project-bound instances (#1790 §10.3): the same turn note for a Bee whose file tools use the operator-selected
++# project workspace shared by tasks in the instance. Empty text turns this part off.
++[project_workspace]
++note = """[Host] Your file tools use the operator-selected project workspace, shared by tasks in this instance. \
++Use paths relative to it: "." is the project folder. It may already contain files from the user or other tasks. \
++Inspect existing files before editing and preserve unrelated content. Paths outside the project folder \
++are refused by the file tools."""
+diff --git a/temp/hive-tools/src/dm_hive_tools/prompt.py b/temp/hive-tools/src/dm_hive_tools/prompt.py
+index 069c0dd0..5ffa517f 100644
+--- a/temp/hive-tools/src/dm_hive_tools/prompt.py
++++ b/temp/hive-tools/src/dm_hive_tools/prompt.py
+@@ -9,9 +9,9 @@ PACKAGE = "dm_hive_tools.config"
+ PROMPT_FILE = "bee_prompt.toml"
+ 
+ 
+-def _note(text: str | None, section: str) -> str:
+-    if text is None:
+-        text = resources.files(PACKAGE).joinpath(PROMPT_FILE).read_text(encoding="utf-8")
++def task_workspace_note(text: str | None = None, *, project_bound: bool = False) -> str:
++    """The configured note (``""`` = off). It must be plain text without NUL."""
++    return _note(text, "project_workspace" if project_bound else "task_workspace")
+     note = tomllib.loads(text).get(section, {}).get("note", "")
+     if type(note) is not str or "\0" in note:
+         raise ValueError(f"[{section}] note must be plain text")
+@@ -28,9 +28,9 @@ def ask_user_note(text: str | None = None) -> str:
+     return _note(text, "ask_user")
+ 
+ 
+-def bee_turn_note(text: str | None = None) -> str:
++def bee_turn_note(text: str | None = None, *, project_bound: bool = False) -> str:
+     """The whole note each Bee turn input carries: the workspace note, then the ask_user note; ``""`` when both are off."""
+-    return "\n".join(note for note in (task_workspace_note(text), ask_user_note(text)) if note)
++    return "\n".join(note for note in (task_workspace_note(text, project_bound=project_bound), ask_user_note(text)) if note)
+ 
+ 
+ __all__ = ["ask_user_note", "bee_turn_note", "task_workspace_note"]
+diff --git a/temp/hive-tools/src/dm_hive_tools/workspace.py b/temp/hive-tools/src/dm_hive_tools/workspace.py
+index c2e89383..221ba732 100644
+--- a/temp/hive-tools/src/dm_hive_tools/workspace.py
++++ b/temp/hive-tools/src/dm_hive_tools/workspace.py
+@@ -1,8 +1,9 @@
+ """Task workspace resolution for Hive tools (#1783).
+ 
+-The authorized root of a call is the Host-bound Task's workspace,
++By default the authorized root of a call is the Host-bound Task's workspace,
+ ``<workspace>/<tasks_dir>/<sha256(task_ref)>/<work_dir>/``, derived by the Host from the Run / Session
+-binding (the model never names it). Every path is resolved by opening one component at a time from
++binding (the model never names it). An operator can provision a fresh instance for one shared
++project via this module's CLI; its sealed canonical root and inode are revalidated per operation. Every path is resolved by opening one component at a time from
+ the root's directory descriptor with ``O_NOFOLLOW``; no string-prefix check decides access. A
+ symbolic link at any level, a ``..`` above the root, an absolute path outside the root, a path swapped
+ for a link after a check, a hard-linked file and a non-regular file are all refused. ``.`` and ``..``
+@@ -13,6 +14,7 @@ from __future__ import annotations
+ import contextlib
+ import errno
+ import hashlib
++import json
+ import os
+ import stat
+ from dataclasses import dataclass
+@@ -250,7 +252,7 @@ def _overlaps(one: tuple[str, ...], other: tuple[str, ...]) -> bool:
+ 
+ 
+ class TaskWorkspaces:
+-    """The Host-owned per-Task workspaces under one DM workspace.
++    """Host-owned per-Task workspaces, or one operator-provisioned project for an isolated instance.
+ 
+     Operation receipts are Host-private: they live in ``<workspace>/<receipts_dir>/``, outside every
+     model-readable root (the task directories and every ``shared_read`` root), so no read tool reaches
+@@ -263,10 +265,16 @@ class TaskWorkspaces:
+         if _overlaps(_plain_parts(layout.receipts_dir), _plain_parts(layout.tasks_dir)):
+             raise WorkspaceRefused("receipts must be outside the task directories")
+         # Once, at startup: afterwards a ``<tasks_dir>/receipts`` entry is no Host state and is never imported.
++        self._project = _ProjectBinding.load(self.base, layout)
+         self._legacy_retired = False
+         with contextlib.suppress(OSError):
+             self._legacy_retired = self.retire_legacy_receipts()
+ 
++    @property
++    def project_bound(self) -> bool:
++        """Whether this instance was provisioned for a shared project by its operator."""
++        return self._project is not None
++
+     def _task_parts(self, task_ref: str) -> tuple[str, ...]:
+         return (*_plain_parts(self.layout.tasks_dir), task_directory_name(task_ref))
+ 
+@@ -275,6 +283,9 @@ class TaskWorkspaces:
+ 
+     def for_task(self, task_ref: str, *, readonly: bool, create: bool = False) -> Workspace:
+         """The work directory of the Host-bound Task (created only when ``create``)."""
++        if self._project is not None:
++            task_directory_name(task_ref)  # still validate Host task identity
++            return self._project.workspace(readonly=readonly)
+         return Workspace(self.base, (*self._task_parts(task_ref), *_plain_parts(self.layout.work_dir)),
+                          self.layout, readonly=readonly, create=create)
+ 
+@@ -284,6 +295,8 @@ class TaskWorkspaces:
+ 
+         Keyed by operation ID (not by Task), so reconciliation can look an operation up by its ID alone.
+         """
++        if self._project is not None:
++            self._project.validate()
+         fd = _open_under(self.base, _plain_parts(self.layout.receipts_dir), create=True)
+         try:
+             yield fd
+@@ -335,6 +348,8 @@ class TaskWorkspaces:
+         Refused when it would contain, equal or sit inside the receipts directory, or while receipts of an
+         earlier version could not be moved out of it yet.
+         """
++        if self._project is not None and relative_root == self.layout.tasks_dir:
++            return self._project.workspace(readonly=True)
+         parts = _plain_parts(relative_root)
+         if _overlaps(parts, _plain_parts(self.layout.receipts_dir)):
+             raise WorkspaceRefused("a model-readable root cannot reach Host-private receipts")
+@@ -350,3 +365,149 @@ class TaskWorkspaces:
+ 
+ __all__ = ["LEGACY_RECEIPTS_DIR", "MISSING", "NOT_FOUND", "OUTSIDE_WORKSPACE", "Entry", "TaskWorkspaces", "Workspace",
+            "WorkspaceRefused", "refusal_class", "task_directory_name"]
++
++
++# Operator provisioning is deliberately local-only. No model argument, user message,
++# environment variable or legacy room.project value can select this root.
++_PROJECT_DIR = ".hive-project"
++_PROJECT_ERROR = "project workspace binding unavailable or changed"
++
++
++def _read_binding(base: str) -> dict | None:
++    try:
++        directory = _open_under(base, (_PROJECT_DIR,))
++    except WorkspaceRefused as error:
++        if str(error) == MISSING:
++            return None
++        raise
++    try:
++        values = []
++        for name in ("binding.json", "sealed"):
++            fd = os.open(name, _FILE_FLAGS, dir_fd=directory)
++            with os.fdopen(fd, "rb") as stream:
++                info = os.fstat(stream.fileno())
++                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 16384:
++                    raise WorkspaceRefused(_PROJECT_ERROR)
++                values.append(stream.read(16385))
++        if hashlib.sha256(values[0]).hexdigest().encode() != values[1]:
++            raise WorkspaceRefused(_PROJECT_ERROR)
++        record = json.loads(values[0])
++        if (type(record) is not dict or set(record) != {"version", "root", "device", "inode"}
++                or record["version"] != 1 or type(record["root"]) is not str
++                or not os.path.isabs(record["root"]) or "\\" in record["root"]
++                or os.path.normpath(record["root"]) != record["root"]
++                or any(type(record[key]) is not int for key in ("device", "inode"))):
++            raise WorkspaceRefused(_PROJECT_ERROR)
++        return record
++    except (OSError, ValueError, TypeError):
++        raise WorkspaceRefused(_PROJECT_ERROR) from None
++    finally:
++        os.close(directory)
++
++
++class _ProjectWorkspace(Workspace):
++    def __init__(self, binding, *, readonly):
++        self._binding = binding
++        # Open from /, not from a string base that could follow replaced ancestors.
++        super().__init__("/", binding.parts, binding.layout, readonly=readonly)
++
++    @contextlib.contextmanager
++    def directory(self, parts):
++        self._binding.validate()
++        with super().directory(()) as root:
++            self._binding.check_inode(root)
++            fd = os.dup(root)
++        try:
++            for part in parts:
++                child = _open_dir_at(fd, part)
++                os.close(fd)
++                fd = child
++            yield fd
++        finally:
++            os.close(fd)
++
++
++class _ProjectBinding:
++    def __init__(self, base, layout, record):
++        self.base, self.layout, self.record = base, layout, record
++        self.parts = _plain_parts(record["root"].lstrip("/"))
++        if _overlaps(PurePosixPath(base).parts, PurePosixPath(record["root"]).parts):
++            raise WorkspaceRefused("project and service state must be disjoint")
++        self.validate()
++
++    @classmethod
++    def load(cls, base, layout):
++        record = _read_binding(base)
++        return None if record is None else cls(base, layout, record)
++
++    def check_inode(self, fd):
++        info = os.fstat(fd)
++        if (info.st_dev, info.st_ino) != (self.record["device"], self.record["inode"]):
++            raise WorkspaceRefused(_PROJECT_ERROR)
++
++    def validate(self):
++        if _read_binding(self.base) != self.record:
++            raise WorkspaceRefused(_PROJECT_ERROR)
++        try:
++            fd = _open_under("/", self.parts)
++            try:
++                self.check_inode(fd)
++            finally:
++                os.close(fd)
++        except OSError:
++            raise WorkspaceRefused(_PROJECT_ERROR) from None
++
++    def workspace(self, *, readonly):
++        self.validate()
++        return _ProjectWorkspace(self, readonly=readonly)
++
++
++def _main():
++    """Provision a NEW isolated service state directory; never rebind an existing one."""
++    import argparse
++    from .catalog import load_catalog
++
++    parser = argparse.ArgumentParser(description="Provision an isolated Hive instance for an authorized project")
++    parser.add_argument("--state-dir", required=True, help="new absolute service state directory")
++    parser.add_argument("--project-dir", required=True, help="existing authorized absolute project directory")
++    args = parser.parse_args()
++    try:
++        if not all(os.path.isabs(p) for p in (args.state_dir, args.project_dir)):
++            raise ValueError("both directories must be absolute")
++        base, root = os.path.realpath(args.state_dir), os.path.realpath(args.project_dir)
++        if _overlaps(PurePosixPath(base).parts, PurePosixPath(root).parts):
++            raise ValueError("project and service state must be disjoint")
++        fd = _open_under("/", _plain_parts(root.lstrip("/")))
++        try:
++            info = os.fstat(fd)
++            record = dict(version=1, root=root, device=info.st_dev, inode=info.st_ino)
++        finally:
++            os.close(fd)
++        # Exclusive creation prevents adoption of old sessions, results or uncertain effects.
++        # An interrupted provision is never retried into this directory: choose a fresh one.
++        os.mkdir(base, 0o700)
++        directory = _open_under(base, (_PROJECT_DIR,), create=True)
++        try:
++            data = json.dumps(record, sort_keys=True).encode()
++            for name, content in (("binding.json", data), ("sealed", hashlib.sha256(data).hexdigest().encode())):
++                out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
++                with os.fdopen(out, "wb") as stream:
++                    stream.write(content)
++                    stream.flush()
++                    os.fsync(stream.fileno())
++            os.fsync(directory)
++        finally:
++            os.close(directory)
++        parent = _open_under(base, ())
++        try:
++            os.fsync(parent)
++        finally:
++            os.close(parent)
++        TaskWorkspaces(base, load_catalog().workspace)
++    except (OSError, ValueError) as error:
++        parser.exit(1, f"Hive project provisioning refused: {error}\n")
++    print(base)
++
++
++if __name__ == "__main__":
++    _main()
+diff --git a/temp/hive-tools/tests/test_hive_tools_project.py b/temp/hive-tools/tests/test_hive_tools_project.py
+new file mode 100644
+index 00000000..78ffcac5
+--- /dev/null
++++ b/temp/hive-tools/tests/test_hive_tools_project.py
+@@ -0,0 +1,158 @@
++"""Operator binding through real Hive providers; Host lane/input authority uses explicit fixtures."""
++import asyncio
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++import unittest
++
++from dm_hive_tools.catalog import load_catalog
++from dm_hive_tools.providers import AgentCoreEffectProvider, AgentCoreToolProvider, ToolRefused, build_tools
++from dm_hive_tools.workspace import TaskWorkspaces, WorkspaceRefused
++from test_hive_tools_providers import SCOPE, gateway_call, task
++from test_hive_tools_inputs import FakeInputs, SERVICE, SOURCE
++
++
++class ProjectTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.root = Path(self.tmp.name).resolve()
++        self.project = self.root / 'project'
++        self.project.mkdir()
++        self.state = self.root / 'state'
++        self.provision(self.state, self.project)
++
++    def provision(self, state, project, ok=True):
++        result = subprocess.run([sys.executable, '-B', '-m', 'dm_hive_tools.workspace',
++                                 '--state-dir', str(state), '--project-dir', str(project)],
++                                capture_output=True, text=True)
++        self.assertEqual(result.returncode == 0, ok, result.stderr)
++
++    def tools(self):
++        tools = build_tools(str(self.state))
++        provider = AgentCoreEffectProvider(tools)
++        provider.attach_lanes(lambda session: (SCOPE, task('task-1'), None) if session == 'runtime' else None)
++        return tools, provider
++
++    def effect(self, provider, name, args, op):
++        result, _ = asyncio.run(provider.bound_effect(name)('runtime', 'task-1', op, args))
++        return result
++
++    def read(self, provider, path):
++        return asyncio.run(provider.reader('read_file').read(SCOPE, task('task-1'), None, {'file_path': path}))
++
++    def test_real_tools_read_write_edit_beebou_and_restart_replay(self):
++        (self.project / 'calc.py').write_text('answer = 1\n')
++        tools, bee = self.tools()
++        self.assertIn('answer = 1', self.read(bee, 'calc.py'))
++        self.effect(bee, 'edit_file', {'file_path': 'calc.py', 'old_string': '1', 'new_string': '42'}, 'edit')
++        result = self.effect(bee, 'write_file', {'file_path': 'result.txt', 'content': '42'}, 'write')
++        self.assertEqual((self.project / 'calc.py').read_text(), 'answer = 42\n')
++        self.assertEqual((self.project / 'result.txt').read_text(), '42')
++        beebou = AgentCoreToolProvider(tools, lambda: tools.workspaces.shared_read(tools.catalog.beebou.read_root))
++        reply = beebou.execute(gateway_call(), {'tool': 'read_file', 'arguments': {'file_path': 'calc.py'}})
++        self.assertIn('answer = 42', json.loads(reply.content)['content'])
++        _, restarted = self.tools()
++        self.assertEqual(self.effect(restarted, 'write_file', {'file_path': 'result.txt', 'content': 'bad'}, 'write'), result)
++        self.assertEqual((self.project / 'result.txt').read_text(), '42')
++        self.assertEqual(asyncio.run(restarted.lookup('write')), result)
++        self.assertEqual(set(p.name for p in self.project.iterdir()), {'calc.py', 'result.txt'})
++        self.assertTrue((self.state / tools.catalog.workspace.receipts_dir).is_dir())
++
++    def test_project_shared_only_by_explicit_instance_default_tasks_stay_isolated(self):
++        tools, _ = self.tools()
++        self.assertEqual(tools.workspaces.for_task('one', readonly=True).root,
++                         tools.workspaces.for_task('two', readonly=True).root)
++        default = self.root / 'default'; default.mkdir()
++        owner = TaskWorkspaces(str(default), load_catalog().workspace)
++        one = owner.for_task('one', readonly=False, create=True)
++        two = owner.for_task('two', readonly=True, create=True)
++        Path(one.root, 'secret').write_text('one')
++        with self.assertRaises(WorkspaceRefused): two.read_bytes('secret', 100)
++        self.provision(default, self.project, ok=False)
++
++    def test_same_or_different_folder_cannot_rebind_existing_instance(self):
++        self.provision(self.state, self.project, ok=False)
++        other = self.root / 'other'; other.mkdir()
++        self.provision(self.state, other, ok=False)
++        second = self.root / 'second'
++        self.provision(second, other)
++        tools, bee = self.tools()
++        self.effect(bee, 'write_file', {'file_path': 'result.txt', 'content': 'one'}, 'same-op')
++        second_tools = build_tools(str(second))
++        self.assertIsNone(asyncio.run(AgentCoreEffectProvider(second_tools).lookup('same-op')))
++        self.assertFalse((other / 'result.txt').exists())
++
++    def test_canonical_alias_and_replaced_alias(self):
++        alias = self.root / 'alias'; alias.symlink_to(self.project, target_is_directory=True)
++        state = self.root / 'alias-state'; self.provision(state, alias)
++        owner = TaskWorkspaces(str(state), load_catalog().workspace)
++        alias.unlink(); alias.symlink_to(self.state, target_is_directory=True)
++        self.assertEqual(owner.for_task('task', readonly=True).root, str(self.project))
++        self.assertEqual(TaskWorkspaces(str(state), load_catalog().workspace).for_task('task', readonly=True).root,
++                         str(self.project))
++
++    def test_root_replacement_refused_live_reconnect_and_receipt_lookup(self):
++        tools, bee = self.tools()
++        held = tools.workspaces.for_task('task-1', readonly=True)
++        self.effect(bee, 'write_file', {'file_path': 'result.txt', 'content': 'one'}, 'write')
++        self.project.rename(self.root / 'old'); self.project.mkdir()
++        for call in (lambda: held.list_dir(''), lambda: self.tools(), lambda: asyncio.run(bee.lookup('write'))):
++            with self.assertRaises(WorkspaceRefused): call()
++        self.assertFalse((self.project / 'result.txt').exists())
++
++    def test_replaced_ancestor_link_is_refused(self):
++        tools, _ = self.tools()
++        held = tools.workspaces.for_task('task', readonly=True)
++        self.project.rename(self.root / 'old')
++        self.project.symlink_to(self.root / 'old', target_is_directory=True)
++        with self.assertRaises(WorkspaceRefused): held.list_dir('')
++        with self.assertRaises(WorkspaceRefused): self.tools()
++
++    def test_traversal_symlinks_and_hardlinks_never_read_or_write_outside(self):
++        outside = self.root / 'outside'; outside.write_text('secret')
++        (self.project / 'sym').symlink_to(outside)
++        os.link(outside, self.project / 'hard')
++        _, bee = self.tools()
++        for path in ('../outside', str(outside), 'sym', 'hard'):
++            with self.assertRaises(ToolRefused): self.read(bee, path)
++            result = self.effect(bee, 'write_file', {'file_path': path, 'content': 'bad'}, 'op-' + path)
++            self.assertIn('refused', result.get('status', '') + result.get('content', '').lower())
++        self.assertEqual(outside.read_text(), 'secret')
++
++    def test_missing_relative_and_overlapping_roots_refused(self):
++        for name, project in (('missing', self.root / 'absent'), ('relative', Path('relative')),
++                              ('inside', self.project)):
++            state = self.project / 'state' if name == 'inside' else self.root / name
++            self.provision(state, project, ok=False)
++        self.provision(self.root / 'ancestor', self.root, ok=False)
++
++    def test_metadata_loss_corruption_or_drift_fails_closed(self):
++        owner = TaskWorkspaces(str(self.state), load_catalog().workspace)
++        metadata = self.state / '.hive-project' / 'binding.json'
++        original = metadata.read_bytes()
++        for data in (b'{}', b'not json', original.replace(b'"version": 1', b'"version": 2')):
++            metadata.write_bytes(data)
++            with self.assertRaises(WorkspaceRefused): owner.for_task('task', readonly=True)
++            with self.assertRaises(WorkspaceRefused): self.tools()
++        metadata.unlink()
++        with self.assertRaises(WorkspaceRefused): self.tools()
++
++    def test_attachments_remain_separate_fenced_and_receipts_unreadable(self):
++        inputs = FakeInputs(str(self.state))
++        inputs.attach('task-1', SOURCE, 'upload.txt', b'attachment')
++        tools = build_tools(str(self.state), services={SERVICE: inputs})
++        bee = AgentCoreEffectProvider(tools)
++        self.assertIn('attachment', self.read(bee, f'inputs/{SOURCE}/upload.txt'))
++        self.assertFalse((self.project / 'inputs').exists())
++        inputs.held.clear()
++        with self.assertRaises(ToolRefused): self.read(bee, f'inputs/{SOURCE}/upload.txt')
++        for path in ('../state/.hive-project/binding.json', str(self.state / '.hive-project/binding.json')):
++            with self.assertRaises(ToolRefused): self.read(bee, path)
++
++
++if __name__ == '__main__':
++    unittest.main()
+-- 
+2.43.0
+
+
+From ea0926353d8d5588f259209184d4290e08675323 Mon Sep 17 00:00:00 2001
+From: Etienne Filhol <etienne.filhol@hotmail.fr>
+Date: Tue, 17 Nov 2026 23:29:24 +0100
+Subject: [PATCH 4/5] docs(hive): record project workspace validation and
+ limits
+
+---
+ .../contracts/hive-project-workspace.md       |   2 +-
+ docs/verification/hive-project-workspace.md   | 140 ++++++++++++++++++
+ 2 files changed, 141 insertions(+), 1 deletion(-)
+ create mode 100644 docs/verification/hive-project-workspace.md
+
+diff --git a/docs/implementations/contracts/hive-project-workspace.md b/docs/implementations/contracts/hive-project-workspace.md
+index edf00263..0bba23d3 100644
+--- a/docs/implementations/contracts/hive-project-workspace.md
++++ b/docs/implementations/contracts/hive-project-workspace.md
+@@ -135,7 +135,7 @@ read/write/edit providers, Beebou visibility, restart receipt replay, different
+ instance receipt separation, default isolation, canonical aliases, root drift,
+ metadata failures, attachment holds and traversal/link denial. Host lane and
+ attachment authority are controlled fixtures; agent-core file tools and workspace
+-owner are real. See the linked verification record for commands, exact source,
++owner are real. See the [verification record](../../verification/hive-project-workspace.md) for commands, exact source,
+ packaging, failures and unrun service/device checks. This candidate does not
+ claim the legacy room API, HarmonyOS project selection, GAIA scores or live model
+ acceptance, and uses `Related to #698` rather than closing its broader scope.
+diff --git a/docs/verification/hive-project-workspace.md b/docs/verification/hive-project-workspace.md
+new file mode 100644
+index 00000000..321ecb99
+--- /dev/null
++++ b/docs/verification/hive-project-workspace.md
+@@ -0,0 +1,140 @@
++# Hive project workspace candidate — local verification
++
++Implementation revision: `1de6d7cf0432b273b7f25dc12b8dca6a49f271ff`.
++Base/main: `60553ad58dc07bbbfd4faeb3e61e801dbbdb3885` (fetched, reconfirmed before
++handoff). Branch: `feat/hive-project-workspace-current`. The subsequent evidence
++commit changes documentation only. PR #699 remote head remains
++`521a239e4d9c412edb335811ba505a47e61d6ebb`; it was not pushed or edited.
++The original head is retained as local `backup/pr-699-original-521a239`.
++
++[Specification and design](../implementations/contracts/hive-project-workspace.md).
++This is scoped local evidence, not native CI, full service acceptance or merge
++permission. Maintainer permission/recovery design acceptance remains pending.
++
++## Reproduction and real participants
++
++Before editing, on the base revision, create sibling `state` and `project`
++directories, put `notes.txt` in project, and call
++`TaskWorkspaces(state, load_catalog().workspace).for_task('task', readonly=True,
++create=True).read_bytes('notes.txt', 100)`. It refuses with
++`no such file or directory in the task workspace`: current Hive selects its
++private task folder and has no operator binding to the sibling project.
++
++Final tests use CPython **3.13.16**, agent-core **0.1.19** installed from the
++repository's `harness/agent-core`, its resolved dependencies and the current
++Bridge wheel. The production adapter test imports Bridge/Hive packages from
++that installed wheel and server contracts from this checkout (`PYTHONPATH=.`).
++The actual `Workspace`, agent-core read/write/edit tools, Registry, PluginGateway
++and production `bee_host_tools` / `BeebouHostTools` are used. Host task/lane and
++attachment-hold authority are explicit fixtures; no model or owned WorkSwarm
++process runs in the new tests. No live API spend, HF datasets or model downloads.
++
++The following commands ran from this checkout. `P=.scratch/venv/bin/python` and
++`TMPDIR=$PWD/.scratch/tmp`; all installs/cache/scratch belong to this task.
++
++## Passed at the implementation revision
++
++```sh
++PYTHONPATH=.:temp/hive-tools/src:temp/hive-tools/tests "$P" -B -m unittest \
++  test_hive_tools_workspace test_hive_tools_project test_hive_tools_binding \
++  test_hive_tools_providers test_hive_tools_catalog \
++  test_hive_tools_ask_plan_skill test_hive_tools_deliver_config
++```
++
++**67 passed**, zero skips (11.913 seconds). Includes ten new provisioning,
++read/write/edit, replay/restart, default/project isolation, root replacement,
++metadata, path escape, attachment and receipts cases. Earlier standalone default
++workspace suite: 16 passed; this coverage is included in the 67, not additive.
++
++```sh
++uv build --python "$P" --wheel --no-build-isolation --out-dir .scratch/wheels \
++  harness/personal-agent/services/agent_bridge
++uv pip install --python "$P" --no-deps --reinstall \
++  .scratch/wheels/digitalmate_server_engine-0.2.0-py3-none-any.whl
++PYTHONPATH=. "$P" -B -m unittest discover \
++  -s harness/personal-agent/services/agent_bridge/tests \
++  -p test_hive_project_workspace.py
++```
++
++Wheel built; **1 production assembly test passed**, zero skips (9.033 seconds).
++It provisions via the installed CLI, edits the selected `calc.py` through the
++Bee production factory, reads the result through the Beebou Registry/Gateway,
++checks read/write visibility and asserts project versus default prompt selection.
++The wheel's `workspace.py`, `prompt.py`, `config/bee_prompt.toml` and
++`server_engine/hive_bee_tools.py` were byte-compared with the committed sources.
++Wheel SHA-256: `d44ebfa2ce02390fc6f610e9f26abb302b755fa2933ea027453e82230fa5fc4f`.
++This is a local packaging check, not the isolated trusted installed-package gate.
++
++```sh
++python3 tools/architecture/check.py \
++  --policy docs/implementations/migration/module-ownership.json --root . --format json
++git diff --check
++```
++
++Architecture: **zero findings**. Scanner/policy and ownership manifests are
++unchanged from base; no export/dependency registration was widened. Whitespace
++check passed. Existing published interfaces gained the project mode/property and
++optional prompt selector; the permission contract still needs design acceptance.
++
++## Failures, recovery and unrun checks
++
++- Initial edit briefly had an indentation error, fixed before verification.
++- First project run began while dependencies were still installing: two tool
++  unavailable errors. The final ten cases and 67-test group pass after install.
++- Bee socket-suite imports initially lacked history-recovery, aiosqlite and then
++  telethon. Installing declared Bridge dependencies resolved those import errors.
++- Restricted execution prevented Unix socket binding (ten errors). Re-running
++  with local socket permission selected ten Bee tests: **9 passed, 1 failed**,
++  `test_the_rail_policy_is_the_catalog`. That same policy equality assertion
++  failed on an untouched main source export in the same environment. The new
++  binding does not alter catalog policy; this remains an unresolved broader gate.
++- Full Hive tools discovery stalled in
++  `test_hive_tools_inputs.FenceTests.test_a_withdrawal_while_reading_discloses_nothing`
++  (grep after attachment withdrawal). First run interrupted; a diagnostic run
++  emitted a 45-second stack and reached its 120-second timeout. The single test
++  on untouched main also reached its 35-second timeout. No pass claimed.
++- Broader owner groups (150/90-second limits) also timed out in existing skill
++  cases. The group with exec selected an additional failure in
++  `test_a_detached_process_cannot_hold_the_call_open` (expected detached-output
++  notice absent); that exact assertion also fails on untouched main. These groups
++  are incomplete, not passing suites. Their unresolved skill timeouts have not
++  been assigned a root cause.
++- Existing Beebou adapter suite reached its 90-second timeout after two completed
++  tests; no completed-suite claim or baseline diagnosis is made for it.
++- Full installed service → authenticated Home → owned WorkSwarm with a controlled
++  model was **NOT_RUN** for this candidate. Parent artifacts prove a different
++  revision and cannot substitute for this acceptance. All-repository server,
++  isolated package proof, native CI, HarmonyOS/ArkTS/device and live model checks
++  were **NOT_RUN**. No GAIA score or `agent.workspace/v1` full-service proof claimed.
++
++Independent read-only review found two P2 items: the old empty-task prompt was
++wrong for a shared project, and the startup example omitted Hive flags. Both were
++fixed; production adapter assertions cover the prompt selection and the command
++now enables results/turns/Bees/effects. Reviewer found no further security/replay
++blocker within the documented scope. No second review was requested; these fixes
++and final evidence still need parent/maintainer review. Template-based design
++slides are supplied; their acceptance is pending.
++
++Raw logs remain in checkout-local ignored `.scratch/` for parent inspection.
++Temporary dependency environments, caches, baseline exports and wheel were
++removed after validation; no shared resources or parent files were changed.
++
++## Adapter consumption
++
++Before starting the per-trial service, invoke its installed Python:
++
++```sh
++python -m dm_hive_tools.workspace \
++  --state-dir /trial/new-state --project-dir /trial/authorized-task-tree
++```
++
++Use a **nonexistent child** of the trial temporary directory for `new-state`;
++the parent adapter currently uses the already-created temporary directory itself.
++Create HOME/config siblings outside the project, then serve with `--workspace`
++pointing at this provisioned state. Enable `--hive-results --hive-turns
++--hive-bees --hive-bee-effects`; replace the parent's current
++`--no-hive-bee-effects`. Keep normal authentication and owned runtime settings.
++No Gateway path parameter, Store write, adapter copy or private task-dir access
++is needed. Continue submitting through authenticated Home and waiting for the
++complete Bee lineage. Project files stay in the original task tree; optional
++uploaded attachments retain their separate read-only input namespace.
+-- 
+2.43.0
+
+
+From a26ae0a7170209d7e945262eeeae449d953c6e74 Mon Sep 17 00:00:00 2001
+From: Etienne Filhol <etienne.filhol@hotmail.fr>
+Date: Tue, 17 Nov 2026 23:44:58 +0100
+Subject: [PATCH 5/5] fix(ci): bind Nullius tasks to the Hive project workspace
+
+---
+ .nullius/README.md                            | 12 ++--
+ .nullius/agents/digitalmate/agent.json        |  2 +-
+ .nullius/agents/digitalmate/gateway.py        | 40 +------------
+ .nullius/agents/digitalmate/prepare.py        |  2 +-
+ .nullius/agents/digitalmate/run.py            | 15 +++--
+ .../agents/digitalmate/tests/test_gateway.py  | 56 ++-----------------
+ .../agents/digitalmate/tests/test_prepare.py  |  1 +
+ .nullius/agents/digitalmate/tests/test_run.py | 34 +++++++++--
+ temp/hive-tools/src/dm_hive_tools/prompt.py   | 10 ++--
+ 9 files changed, 62 insertions(+), 110 deletions(-)
+
+diff --git a/.nullius/README.md b/.nullius/README.md
+index 14b9787b..f9ca3ed2 100644
+--- a/.nullius/README.md
++++ b/.nullius/README.md
+@@ -11,7 +11,7 @@ and the model relay. No separate DigitalMate GAIA harness is used.
+   consumes its `hive_reply` receipt and waits for committed answers and Bee results.
+   This is a command adapter, not ACP or a new agent loop.
+ - `prepare.py` follows the product image's two-environment installation:
+-  WorkSwarm's runtime plus the Host's local agent-core wheel, history recovery
++  WorkSwarm's runtime plus the Host's local agent-core wheel, plugins, history recovery
+   and Bridge extras.
+ 
+ `NULLIUS_CATALOGUE` loads the definition. CI substitutes its exact product
+@@ -19,11 +19,11 @@ commit and generates fresh proofs; the example pin is not the CI revision.
+ The product receives only Nullius's relay URL, token and model through
+ `API_BASE`, `API_KEY` and `MODEL_NAME`, never the provider key or HF token.
+ 
+-One GAIA attachment (up to 10 MiB) uses Home's upload API. Hive currently has no
+-public binding for Nullius's writable task directory; multi-file workspaces are
+-rejected. `agent.workspace/v1` remains unproven,
+-so GAIA stops at conformance. No legacy runner or synthetic workspace fallback
+-is enabled.
++Before startup, `run.py` provisions a fresh Hive state directory bound to
++Nullius's task folder through `dm_hive_tools.workspace`. Bee file tools edit
++that folder directly; Beebou can read it. Service state stays outside it.
++The committed checkout must include the Hive project-workspace capability.
++CI still requires fresh port proofs before GAIA can run.
+ 
+ ## CI behavior
+ 
+diff --git a/.nullius/agents/digitalmate/agent.json b/.nullius/agents/digitalmate/agent.json
+index f1cf6176..2853935a 100644
+--- a/.nullius/agents/digitalmate/agent.json
++++ b/.nullius/agents/digitalmate/agent.json
+@@ -5,7 +5,7 @@
+   "summary": "DigitalMate's Hive service with Beebou and its owned WorkSwarm Bee runtime.",
+   "upstream": {
+     "repository": "https://github.com/openJiuwen-ai/DigitalMate",
+-    "tested": "89d1e173e02e844be4e03af2b8f142480a9f87e6",
++    "tested": "ad935809c5309bd9479cbf4ad80d6518dd727df1",
+     "license": "Apache-2.0"
+   },
+   "install": {
+diff --git a/.nullius/agents/digitalmate/gateway.py b/.nullius/agents/digitalmate/gateway.py
+index b1952363..f02871d0 100644
+--- a/.nullius/agents/digitalmate/gateway.py
++++ b/.nullius/agents/digitalmate/gateway.py
+@@ -1,12 +1,7 @@
+ """Call Hive through the authenticated product Gateway, retaining committed replies."""
+ from __future__ import annotations
+ 
+-import base64
+ import json
+-import mimetypes
+-import os
+-from pathlib import Path
+-import stat
+ import time
+ import uuid
+ 
+@@ -168,31 +163,9 @@ def stop_tasks(gateway: Gateway, completion: Completion) -> None:
+             break
+ 
+ 
+-def attachment(project_path: Path) -> dict | None:
+-    """GAIA supplies at most one attachment; this is not a writable workspace binding."""
+-    files = list(project_path.iterdir())
+-    if not files:
+-        return None
+-    if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
+-        raise RuntimeError("Hive accepts one regular attachment, not a multi-file workspace")
+-    path = files[0]
+-    maximum = 10 * 1024 * 1024
+-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+-    with os.fdopen(fd, "rb") as stream:
+-        metadata = os.fstat(stream.fileno())
+-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > maximum:
+-            raise RuntimeError("Hive attachments must be regular files of at most 10 MiB")
+-        content = stream.read(maximum + 1)
+-    if len(content) > maximum:
+-        raise RuntimeError("Hive attachments must be at most 10 MiB")
+-    return {"name": path.name, "media_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+-            "content": base64.b64encode(content).decode("ascii")}
+-
+-
+-def submit_task(prompt: str, project_path: Path, token: str, *, timeout: float = 600,
++def submit_task(prompt: str, token: str, *, timeout: float = 600,
+                 url: str = "ws://127.0.0.1:18092/digitalmate/ws") -> str:
+-    """Use Home's provenance for Hive tools and its optional read-only attachment."""
+-    uploaded = attachment(project_path)
++    """Submit unchanged text through Home; the service owns its provisioned workspace."""
+     deadline = time.monotonic() + timeout
+     completion = Completion(str(uuid.uuid4()))
+     try:
+@@ -206,15 +179,6 @@ def submit_task(prompt: str, project_path: Path, token: str, *, timeout: float =
+                     raise RuntimeError("DigitalMate returned no Home room")
+                 params = {"action": "room.message", "room_id": home,
+                           "submission_id": completion.message_id, "text": prompt}
+-                if uploaded is not None:
+-                    result = gateway.rpc("digitalmate.request", action="attachment.upload", room_id=home,
+-                                         request_id=str(uuid.uuid4()), **uploaded)
+-                    source = (result.get("attachment") or {}).get("source_id")
+-                    if not isinstance(source, str) or not source.startswith("attachment-"):
+-                        raise RuntimeError("DigitalMate returned no attachment receipt")
+-                    params["source_ids"] = [source]
+-                    params["text"] += "\n\nAttachment path in Hive's read tools: " + json.dumps(
+-                        f"inputs/{source}/{uploaded['name']}", ensure_ascii=False)
+                 receipt = gateway.rpc("digitalmate.request", **params).get("hive_reply")
+                 if not isinstance(receipt, dict):
+                     raise RuntimeError("DigitalMate Home returned no Hive submission receipt")
+diff --git a/.nullius/agents/digitalmate/prepare.py b/.nullius/agents/digitalmate/prepare.py
+index 4b8bc6d3..889c31ac 100644
+--- a/.nullius/agents/digitalmate/prepare.py
++++ b/.nullius/agents/digitalmate/prepare.py
+@@ -23,7 +23,7 @@ def prepare_runtime(location: Path, revision: str, step) -> None:
+     if len(core) != 1:
+         raise RuntimeError("Product runtime installation must produce exactly one local agent-core wheel")
+     # Hive runs agent-core tools in the Host as well as in the owned Bee runtime.
+-    step(["uv", "pip", "install", "--python", python, str(source),
++    step(["uv", "pip", "install", "--python", python, str(source), str(source / "plugins"),
+           str(source / "temp/history-context-recovery"), str(core[0]),
+           str(source / "harness/personal-agent/services/agent_bridge") + "[geo,agent]"])
+     step(["uv", "pip", "check", "--python", python])
+diff --git a/.nullius/agents/digitalmate/run.py b/.nullius/agents/digitalmate/run.py
+index aef76e6b..3529f601 100644
+--- a/.nullius/agents/digitalmate/run.py
++++ b/.nullius/agents/digitalmate/run.py
+@@ -56,8 +56,8 @@ def run(install: Path, prompt: str) -> str:
+ 
+     # Keep product state outside the benchmark workspace and isolated per trial.
+     with tempfile.TemporaryDirectory(prefix="digitalmate-", dir=Path.home()) as temporary:
+-        state = Path(temporary)
+-        home = state / "home"
++        state = Path(temporary) / "state"
++        home = Path(temporary) / "home"
+         home.mkdir()
+         # A CI trial owns a fresh instance, including both Hive runtime processes.
+         # Do not inherit another deployment's endpoints, identity or config files.
+@@ -82,10 +82,17 @@ def run(install: Path, prompt: str) -> str:
+         )
+         for key in ("NO_PROXY", "no_proxy"):
+             env[key] = ",".join(filter(None, (env.get(key), "127.0.0.1,localhost,::1")))
++        # Only the operator provisions the task folder; prompts cannot select
++        # host paths. The product requires a new state directory for each binding.
++        subprocess.run(
++            [sys.executable, "-m", "dm_hive_tools.workspace", "--state-dir", str(state),
++             "--project-dir", str(Path.cwd().resolve())],
++            env=env, stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr, check=True,
++        )
+         service = subprocess.Popen(
+             [sys.executable, "-m", "server_engine.engine_cli", "serve", "--workspace", str(state),
+              "--host", "127.0.0.1", "--port", "18092",
+-             "--hive-results", "--hive-turns", "--hive-bees", "--no-hive-bee-effects"],
++             "--hive-results", "--hive-turns", "--hive-bees", "--hive-bee-effects"],
+             env=env, stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
+             start_new_session=True, cwd=state,
+         )
+@@ -108,7 +115,7 @@ def run(install: Path, prompt: str) -> str:
+                 if time.monotonic() >= deadline:
+                     raise RuntimeError("DigitalMate service did not become ready in 300 seconds")
+                 time.sleep(0.5)
+-            return submit_task(prompt, Path.cwd(), token)
++            return submit_task(prompt, token)
+         finally:
+             stop(service)
+             # Preserve both runtime logs before deleting trial state.
+diff --git a/.nullius/agents/digitalmate/tests/test_gateway.py b/.nullius/agents/digitalmate/tests/test_gateway.py
+index c87f9fd8..5ec688a1 100644
+--- a/.nullius/agents/digitalmate/tests/test_gateway.py
++++ b/.nullius/agents/digitalmate/tests/test_gateway.py
+@@ -1,10 +1,8 @@
+ """Exercise Hive request/result frames; substitutes do not prove an agent port."""
+ from collections import deque
+-import base64
+ import json
+ from pathlib import Path
+ import sys
+-import tempfile
+ import unittest
+ from unittest.mock import MagicMock, patch
+ 
+@@ -46,8 +44,6 @@ class Socket:
+         events = []
+         if method == "digitalmate.request" and params["action"] == "room.home":
+             response["result"] = {"room_id": "home-1"}
+-        elif method == "digitalmate.request" and params["action"] == "attachment.upload":
+-            response["result"] = {"attachment": {"source_id": "attachment-" + "a" * 32}}
+         elif method == "digitalmate.request" and params["action"] == "room.message":
+             response["result"] = {"snapshot": {}, "hive_reply": {
+                 "status": self.status, "message_id": params["submission_id"],
+@@ -86,15 +82,12 @@ class Socket:
+ class GatewayTests(unittest.TestCase):
+     prompt = '  Read the file.\nReturn {"answer": "its content"}.\n'
+ 
+-    def submit(self, socket, timeout=3, files=None):
++    def submit(self, socket, timeout=3):
+         connection = MagicMock()
+         connection.__enter__.return_value = socket
+-        with tempfile.TemporaryDirectory() as directory, \
+-                patch.object(gateway, "connect", return_value=connection) as connect, \
++        with patch.object(gateway, "connect", return_value=connection) as connect, \
+                 patch.object(gateway.time, "monotonic", side_effect=lambda: socket.now):
+-            for name, content in (files or {}).items():
+-                (Path(directory) / name).write_bytes(content)
+-            answer = gateway.submit_task(self.prompt, Path(directory), "local-test-token", timeout=timeout)
++            answer = gateway.submit_task(self.prompt, "local-test-token", timeout=timeout)
+         self.assertEqual(connect.call_args.args, ("ws://127.0.0.1:18092/digitalmate/ws",))
+         self.assertEqual(connect.call_args.kwargs["additional_headers"],
+                          {"Authorization": "Bearer local-test-token"})
+@@ -195,49 +188,10 @@ class GatewayTests(unittest.TestCase):
+             gateway.Gateway(socket, gateway.time.monotonic() - 1).rpc("digitalmate.request", action="room.home")
+         socket.send.assert_not_called()
+ 
+-    def test_single_attachment_uses_owner_upload_and_home_source_ids(self):
+-        socket = Socket()
+-        data = b"a,b\n1,2\n"
+-        self.assertEqual(self.submit(socket, files={"test data.csv": data}), socket.answer)
+-        upload = socket.frames[1]["params"]
+-        self.assertEqual(upload["action"], "attachment.upload")
+-        self.assertEqual(upload["room_id"], "home-1")
+-        self.assertEqual(upload["name"], "test data.csv")
+-        self.assertEqual(base64.b64decode(upload["content"]), data)
+-        submitted = socket.frames[2]["params"]
+-        source = "attachment-" + "a" * 32
+-        self.assertEqual(submitted["source_ids"], [source])
+-        self.assertTrue(submitted["text"].startswith(self.prompt))
+-        self.assertIn(f"inputs/{source}/test data.csv", submitted["text"])
+-
+-    def test_multi_file_workspace_is_not_silently_ignored(self):
+-        with tempfile.TemporaryDirectory() as directory, patch.object(gateway, "connect") as connect:
+-            (Path(directory) / "input.txt").write_text("Read me")
+-            (Path(directory) / "other.txt").write_text("Read me too")
+-            with self.assertRaisesRegex(RuntimeError, "not a multi-file workspace"):
+-                gateway.submit_task(self.prompt, Path(directory), "local-test-token")
+-            connect.assert_not_called()
+-
+-    def test_attachment_rejects_directory_symlink_and_oversize_file(self):
+-        for kind in ("directory", "symlink", "oversize"):
+-            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+-                path = Path(directory) / "input"
+-                if kind == "directory":
+-                    path.mkdir()
+-                elif kind == "symlink":
+-                    path.symlink_to("/etc/hostname")
+-                else:
+-                    with path.open("wb") as output:
+-                        output.truncate(10 * 1024 * 1024 + 1)
+-                with self.assertRaises(RuntimeError), patch.object(gateway, "connect") as connect:
+-                    gateway.submit_task(self.prompt, Path(directory), "local-test-token")
+-                connect.assert_not_called()
+-
+     def test_connection_failure_is_reported_without_credentials(self):
+-        with tempfile.TemporaryDirectory() as directory, \
+-                patch.object(gateway, "connect", side_effect=gateway.WebSocketException("private header")):
++        with patch.object(gateway, "connect", side_effect=gateway.WebSocketException("private header")):
+             with self.assertRaisesRegex(RuntimeError, "Gateway connection failed") as error:
+-                gateway.submit_task(self.prompt, Path(directory), "local-test-token")
++                gateway.submit_task(self.prompt, "local-test-token")
+         self.assertNotIn("private header", str(error.exception))
+ 
+     def test_malformed_matching_response_is_rejected(self):
+diff --git a/.nullius/agents/digitalmate/tests/test_prepare.py b/.nullius/agents/digitalmate/tests/test_prepare.py
+index e5ecc44d..37b43975 100644
+--- a/.nullius/agents/digitalmate/tests/test_prepare.py
++++ b/.nullius/agents/digitalmate/tests/test_prepare.py
+@@ -31,6 +31,7 @@ class ProductInstallationTests(unittest.TestCase):
+         prepare.prepare_runtime(self.location, "revision", self.step)
+         host_install = next(command for command in self.commands if command[:3] == ["uv", "pip", "install"])
+         self.assertIn(str(self.location / "runtime-wheels/openjiuwen-0.1.19-py3-none-any.whl"), host_install)
++        self.assertIn(str(self.location / "src/plugins"), host_install)
+         self.assertIn(str(self.location / "src/temp/history-context-recovery"), host_install)
+         self.assertIn(str(self.location / "src/harness/personal-agent/services/agent_bridge") + "[geo,agent]", host_install)
+         self.assertEqual(self.commands[-1][:3], ["uv", "pip", "check"])
+diff --git a/.nullius/agents/digitalmate/tests/test_run.py b/.nullius/agents/digitalmate/tests/test_run.py
+index 2069da79..30440d71 100644
+--- a/.nullius/agents/digitalmate/tests/test_run.py
++++ b/.nullius/agents/digitalmate/tests/test_run.py
+@@ -85,6 +85,7 @@ class PreparedInstallTests(unittest.TestCase):
+         with patch.dict(adapter.os.environ, inherited, clear=True), \
+                 patch.object(adapter, "require_container"), \
+                 patch.object(adapter.Path, "home", return_value=self.root), \
++                patch.object(adapter.subprocess, "run") as provision, \
+                 patch.object(adapter.subprocess, "Popen", return_value=service) as launch, \
+                 patch.object(adapter, "submit_task", side_effect=failed) as submit, \
+                 patch.object(adapter, "urlopen", return_value=response), \
+@@ -94,10 +95,10 @@ class PreparedInstallTests(unittest.TestCase):
+                 adapter.run(self.install, "Keep this prompt unchanged.")
+             stop.assert_called_once_with(service)
+             self.assertTrue(launch.call_args.kwargs["start_new_session"])
+-            self.assertEqual(submit.call_args.args[:2], ("Keep this prompt unchanged.", Path.cwd()))
+-            self.assertEqual(submit.call_args.args[2], launch.call_args.kwargs["env"]["DIGITALMATE_ACCESS_TOKEN"])
++            self.assertEqual(submit.call_args.args[0], "Keep this prompt unchanged.")
++            self.assertEqual(submit.call_args.args[1], launch.call_args.kwargs["env"]["DIGITALMATE_ACCESS_TOKEN"])
+             command = launch.call_args.args[0]
+-            for flag in ("--hive-results", "--hive-turns", "--hive-bees", "--no-hive-bee-effects"):
++            for flag in ("--hive-results", "--hive-turns", "--hive-bees", "--hive-bee-effects"):
+                 self.assertIn(flag, command)
+             env = launch.call_args.kwargs["env"]
+             self.assertEqual(env["DIGITALMATE_CLIENT_AUTH"], "instance")
+@@ -107,7 +108,13 @@ class PreparedInstallTests(unittest.TestCase):
+             for key, value in self.relay.items():
+                 self.assertEqual(env[key], value)
+             state = launch.call_args.kwargs["cwd"]
+-            self.assertEqual(Path(env["HOME"]), state / "home")
++            self.assertEqual(Path(env["HOME"]), state.parent / "home")
++            self.assertEqual(provision.call_args.args[0], [
++                sys.executable, "-m", "dm_hive_tools.workspace", "--state-dir", str(state),
++                "--project-dir", str(Path.cwd().resolve()),
++            ])
++            self.assertTrue(provision.call_args.kwargs["check"])
++            self.assertEqual(provision.call_args.kwargs["env"], env)
+             self.assertEqual(env["DIGITALMATE_WORKSWARM_TOOL_PYTHON"], str(self.install / "runtime/bin/python"))
+             self.assertFalse(state.exists(), "trial state must be removed after the service stops")
+ 
+@@ -116,6 +123,25 @@ class PreparedInstallTests(unittest.TestCase):
+             with self.assertRaisesRegex(RuntimeError, "requires --backend container"):
+                 adapter.require_container()
+ 
++    def test_failed_workspace_provision_does_not_start_service(self):
++        self.prepare()
++        states = []
++        def refused(command, **kwargs):
++            state = Path(command[command.index("--state-dir") + 1])
++            self.assertFalse(state.exists(), "provisioning must receive a new state directory")
++            states.append(state)
++            raise subprocess.CalledProcessError(1, command)
++        with patch.dict(adapter.os.environ, self.relay, clear=True), \
++                patch.object(adapter, "require_container"), \
++                patch.object(adapter.Path, "home", return_value=self.root), \
++                patch.object(adapter.subprocess, "run", side_effect=refused), \
++                patch.object(adapter.subprocess, "Popen") as launch:
++            with self.assertRaises(subprocess.CalledProcessError):
++                adapter.run(self.install, "Write result.txt")
++            launch.assert_not_called()
++        self.assertEqual(len(states), 1)
++        self.assertFalse(states[0].parent.exists(), "failed provisioning must clean up trial state")
++
+ 
+ class ProcessCleanupTests(unittest.TestCase):
+     def test_cleanup_terminates_group_and_reaps_service_even_after_timeout(self):
+diff --git a/temp/hive-tools/src/dm_hive_tools/prompt.py b/temp/hive-tools/src/dm_hive_tools/prompt.py
+index 5ffa517f..279e89d8 100644
+--- a/temp/hive-tools/src/dm_hive_tools/prompt.py
++++ b/temp/hive-tools/src/dm_hive_tools/prompt.py
+@@ -9,18 +9,18 @@ PACKAGE = "dm_hive_tools.config"
+ PROMPT_FILE = "bee_prompt.toml"
+ 
+ 
+-def task_workspace_note(text: str | None = None, *, project_bound: bool = False) -> str:
+-    """The configured note (``""`` = off). It must be plain text without NUL."""
+-    return _note(text, "project_workspace" if project_bound else "task_workspace")
++def _note(text: str | None, section: str) -> str:
++    if text is None:
++        text = resources.files(PACKAGE).joinpath(PROMPT_FILE).read_text(encoding="utf-8")
+     note = tomllib.loads(text).get(section, {}).get("note", "")
+     if type(note) is not str or "\0" in note:
+         raise ValueError(f"[{section}] note must be plain text")
+     return note.strip()
+ 
+ 
+-def task_workspace_note(text: str | None = None) -> str:
++def task_workspace_note(text: str | None = None, *, project_bound: bool = False) -> str:
+     """The configured note (``""`` = off). It must be plain text without NUL."""
+-    return _note(text, "task_workspace")
++    return _note(text, "project_workspace" if project_bound else "task_workspace")
+ 
+ 
+ def ask_user_note(text: str | None = None) -> str:
+-- 
+2.43.0
+

@@ -1,0 +1,18 @@
+u_id,board_id,task_id,level,category,true_answer,answer_11-20,bucket_11-20,answer_11-26,bucket_11-26,calls_11-20,calls_11-26,in_tok_11-20,in_tok_11-26
+u0033,GAIA-VAL-0ADCC66D41-34,b4cc024b-3f5e-480e-b96a-6656493255b5,2,A 交付层-en dash,Russian-German Legion,Russian-German Legion,PASS,Russian–German Legion,FAIL,34,45,1072216,2126611
+u0086,GAIA-VAL-AA08CE4275-87,c714ab3a-da30-4603-bacd-d008800188b9,1,A 交付层-markdown残留,100,100,PASS,100**,FAIL,3,4,11728,13810
+u0160,GAIA-VAL-7072F2B615-161,0bdb7c40-671d-4ad1-9ce3-986b159c0ddc,3,A 交付层-尾随文本,White; 5876,WHITE;5876,PASS,White; 5876,FAIL,19,13,339633,214155
+u0134,GAIA-VAL-45A1354F9F-135,dc22a632-937f-4e6a-b72f-ba0ff3f5ff97,1,A 交付层-数字写法,Five Hundred Things To Eat Before It's Too Late: and the Very Best Places to Eat Them,Five Hundred Things to Eat Before It's Too Late: And the Ver,PASS,500 Things to Eat Before It's Too Late: And the Very Best Pl,FAIL,53,28,2773751,809623
+u0131,GAIA-VAL-9907C9D945-132,ad2b4d70-9314-4fe6-bfbe-894a45f6055f,3,A 交付层-答案截断,War is not here this is a land of peace,War is not here this is a land of peace,PASS,War is not here,FAIL,47,79,2181432,4456675
+u0011,GAIA-VAL-1F6FAEF601-12,7dd30055-0198-452e-8c25-f73dbe27dcb8,2,A 交付层-精度,1.456,1.456,PASS,1.46,FAIL,35,16,692473,244924
+u0037,GAIA-VAL-C672647A15-38,9b54f9d9-35ee-4a14-b62f-d130ea00317f,3,B 收尾-无marker,Soups and Stews,Soups and Stews,PASS,（无 FINAL ANSWER）,FAIL,39,27,890453,588850
+u0137,GAIA-VAL-8A931BE013-138,a56f1527-3abf-41d6-91f8-7296d6336c3f,2,B 收尾-无marker,185,185,PASS,（无 FINAL ANSWER）,FAIL,59,81,3612813,5652993
+u0052,GAIA-VAL-FBC662574B-53,b415aba4-4b68-4fc6-9b89-2c812e55a3e1,1,C 预算-900s,diamond,diamond,PASS,,ERROR NonZeroAgentExitCodeError,35,84,1085637,6688160
+u0098,GAIA-VAL-38ED7AFFA7-99,f2feb6a4-363c-4c09-a804-0db564eafd68,2,C 预算-900s,900000,900000,PASS,,ERROR NonZeroAgentExitCodeError,54,98,2124268,9233928
+u0067,GAIA-VAL-D4047A9677-68,71345b0a-9c7d-4b50-b2bf-937ec5879845,2,D 生命周期-Bee无文本,Here be dragons,Here be dragons,PASS,,ERROR NonZeroAgentExitCodeError,17,16,221322,243663
+u0082,GAIA-VAL-9927621865-83,d1af70ea-a9a4-421a-b9cc-94b5e02f1788,2,D 生命周期-Bee无文本,736455,736455,PASS,,ERROR NonZeroAgentExitCodeError,33,23,1290062,503460
+u0157,GAIA-VAL-D7E53FDFC5-158,7bd855d8-463d-4ed5-93ca-5fe35145f733,1,D 生命周期-Hive failed,89706.00,89706.00,PASS,,ERROR NonZeroAgentExitCodeError,16,9,239519,78100
+u0050,GAIA-VAL-1E45184CA4-51,42576abe-0deb-4869-8c63-225c2d75a95a,1,E grounding-0工具直答,Maktay mato apple,Maktay Mato Apple,PASS,Maktay Zapple Pa,FAIL,4,4,11902,13694
+u0125,GAIA-VAL-8E8069BF53-126,65da0822-a48a-4a68-bbad-8ed1b835a834,2,E grounding-0工具直答,"Santa Clara, Boston","Santa Clara, Boston",PASS,"Santa Clara, Cambridge",FAIL,18,4,371978,13404
+u0107,GAIA-VAL-354D112679-108,d8152ad6-e4d5-4c12-8bb7-8d57dc10c6de,2,E grounding-取值错,0.03,0.03,PASS,0.01,FAIL,58,39,2744309,1345420
+u0076,GAIA-VAL-7BCB25921A-77,f3917a3d-1d17-4ee2-90c5-683b072218fe,2,E grounding-取值错,2732,2732,PASS,2730,FAIL,34,27,1080887,817488
