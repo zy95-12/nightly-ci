@@ -3,6 +3,8 @@
 # One-off: 2026-12-02. Kept as a record of how the pass@3 trials were launched.
 set -uo pipefail
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# A host that predates DM_CRON_ROOT keeps its layout in .dm-env, beside this script.
+[ -r "$DIR/.dm-env" ] && . "$DIR/.dm-env"
 PATHFILE=${DM_CRON_PATHS:-$DIR/paths.env}
 [ -r "$PATHFILE" ] || { echo "trials-1202.sh: $PATHFILE missing; run bootstrap.sh" >&2; exit 1; }
 . "$PATHFILE"

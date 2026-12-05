@@ -82,9 +82,23 @@ export DM_CATALOGUE_RELEASE=/root/dmcat-release
 cd /root/dm-cron && /root/nullius/.venv/bin/python paths.py env > paths.env
 ```
 
-`DM_CRON_ROOT=/root` + 上两个变量，就是原来那套绝对路径的重建。除此之外：
+`DM_CRON_ROOT=/root` + 上面几个变量，就是原来那套绝对路径的重建。另外两个老机器才需要的：
 
 ```bash
+export DM_CATALOGUE_MCP=/root/dmcat-mcp         # mcp 也有自己的 catalogue
+export NULLIUS_SETTINGS=/root/.config/nullius/settings.json
+```
+
+`NULLIUS_SETTINGS` 在 `HOME` 正常时可以不写；只有在 `NULLIUS_HOME` 被显式指向别处
+时才需要点名。`paths.env` 里刻意**不写 `HOME`**（写的是 `DM_HOME`）——`source` 一个
+文件不该顺手改掉后面所有进程的 `~/.config` 和 `~/.local`，那会让 nullius 去一个
+空目录里找自己的 settings 和 GAIA 缓存。
+
+老机器上建议把这几个变量写进 `dm-cron/.dm-env`，跑入口前 `source` 一次，比每次
+export 稳妥。除此之外：
+
+```bash
+. /root/dm-cron/.dm-env                            # 上面那几个 export
 cp .env.example env && chmod 600 env && $EDITOR env   # OBS_AK/OBS_SK，飞书可选
 
 crontab -l > /tmp/cron.bak
@@ -97,6 +111,9 @@ crontab /tmp/cron.bak
 python doctor.py
 ./run.sh release --limit 2
 ```
+
+`cron` 调 `run.sh` 时不会带上你的 shell 环境，所以老机器要让 `run.sh` 自己 `source`
+`.dm-env`（或把这几行写进 crontab 行首：`. /root/dm-cron/.dm-env &&`）。
 
 外部依赖（不归本仓管，脚本按 `paths.py` 的位置用）：
 `<root>/nullius/.venv/bin/{nullius,python}`、`<root>/dm-src`（worktree 母体）、

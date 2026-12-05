@@ -3,6 +3,8 @@
 # GAIA is started separately (run.sh release); this script only serializes what comes after it.
 set -uo pipefail
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# A host that predates DM_CRON_ROOT keeps its layout in .dm-env, beside this script.
+[ -r "$DIR/.dm-env" ] && . "$DIR/.dm-env"
 PATHFILE=${DM_CRON_PATHS:-$DIR/paths.env}
 [ -r "$PATHFILE" ] || { echo "series.sh: $PATHFILE missing; run bootstrap.sh" >&2; exit 1; }
 . "$PATHFILE"

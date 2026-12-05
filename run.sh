@@ -8,6 +8,9 @@ shift
 # Nothing pythonic is guaranteed on PATH at cron time, so bootstrap writes the paths out
 # once and every entry point sources that file instead of hardcoding them.
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# A host that predates DM_CRON_ROOT keeps the variables that reproduce its layout in
+# .dm-env, beside this script. Cron does not read anyone's profile, so read it here.
+[ -r "$DIR/.dm-env" ] && . "$DIR/.dm-env"
 PATHFILE=${DM_CRON_PATHS:-$DIR/paths.env}
 [ -r "$PATHFILE" ] || { echo "run.sh: $PATHFILE missing; run bootstrap.sh" >&2; exit 1; }
 . "$PATHFILE"

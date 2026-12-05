@@ -91,7 +91,11 @@ def catalogue(target: str) -> Path:
 # Names must match the variables the .sh scripts use. Add a row here before reaching
 # for an absolute path in bash.
 SHELL_VARS = {
-    "HOME": HOME,
+    # Deliberately not HOME: this file is sourced into a live shell, and HOME decides
+    # ~/.config and ~/.local for every process started after it -- nullius's settings and
+    # its GAIA cache among them. A second copy of nullius at /root/nullius would then read
+    # /root/dm-cron/.config and find neither. DM_HOME is what the scripts get.
+    "DM_HOME": HOME,
     "WORK": WORK,
     "STATE": STATE,
     "LOGS": LOGS,

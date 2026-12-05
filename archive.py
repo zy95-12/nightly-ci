@@ -703,8 +703,11 @@ def archive_run(ctx: dict, *, do_upload: bool = True) -> dict:
         if do_upload:
             prefix = prefix_for(ctx["run_id"], ctx["attempt"], source)
             status, missing = upload(staging, prefix)
-        else:
-            missing = ["not uploaded (archive disabled for this run)"]
+        elif status == "failed":
+            # Collected, deliberately not shipped: a smoke run keeps its evidence on disk.
+            # "failed" here means "not in the store", which is true but not a failure.
+            status = "local"
+            missing = ["not uploaded (smoke run; evidence kept locally)"]
         doc = manifest(ctx, staging, status, missing, image, runtime)
         (staging / "manifest.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1),
                                                encoding="utf-8")

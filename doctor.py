@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import paths
 
@@ -94,7 +95,11 @@ def check_model() -> dict:
     try:
         values = json.loads(paths.SETTINGS.read_text())
     except FileNotFoundError:
-        return check("model gateway", FAIL, f"{paths.SETTINGS} missing")
+        # A host whose root is not $HOME keeps its settings elsewhere; name the variable
+        # rather than claiming the file is missing.
+        hint = "" if paths.SETTINGS == Path.home() / ".config/nullius/settings.json" else \
+               f"; set NULLIUS_SETTINGS if it is at the usual place"
+        return check("model gateway", FAIL, f"{paths.SETTINGS} missing{hint}")
     except json.JSONDecodeError as e:
         return check("model gateway", FAIL, f"{paths.SETTINGS} is not JSON: {e}")
     base, key = values.get("MODEL_API_URL", ""), values.get("MODEL_API_KEY", "")
@@ -157,10 +162,13 @@ def check_fit() -> dict:
 
 
 def check_gaia() -> dict:
-    found = list(paths.UPSTREAMS.glob("gaia/*/.gaia-cache"))
+    # The upstreams root follows NULLIUS_HOME; a host that pins it (or an older nullius
+    # that wrote somewhere else) still has its cache found through the same variable.
+    found = sorted(paths.UPSTREAMS.glob("gaia/*/.gaia-cache"))
     if found:
-        size = sum(f.stat().st_size for f in found[0].rglob("*") if f.is_file()) / 2**20
-        return check("GAIA data", OK, f"{size:.0f}M cached at {found[0]}")
+        newest = max(found, key=lambda d: d.stat().st_mtime)
+        size = sum(f.stat().st_size for f in newest.rglob("*") if f.is_file()) / 2**20
+        return check("GAIA data", OK, f"{size:.0f}M cached at {newest}")
     return check("GAIA data", WARN, "not downloaded yet; the first run fetches ~11M")
 
 
